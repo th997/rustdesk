@@ -702,6 +702,9 @@ impl Drop for CheckTestNatType {
 }
 
 pub fn test_nat_type() {
+    if Config::get_rendezvous_server().is_empty() {
+        return;
+    }
     test_ipv6_sync();
     use std::sync::atomic::{AtomicBool, Ordering};
     std::thread::spawn(move || {
@@ -748,6 +751,9 @@ async fn test_nat_type_() -> ResultType<bool> {
     log::info!("Testing nat ...");
     let start = std::time::Instant::now();
     let server1 = Config::get_rendezvous_server();
+    if server1.is_empty() {
+        return Ok(true);
+    }
     let server2 = crate::increase_port(&server1, -1);
     let mut msg_out = RendezvousMessage::new();
     let serial = Config::get_serial();
@@ -810,6 +816,7 @@ pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, boo
     }
     let mut b: Vec<String> = b
         .drain(..)
+        .filter(|x| !x.is_empty())
         .map(|x| socket_client::check_port(x, config::RENDEZVOUS_PORT))
         .collect();
     let c = if b.contains(&a) {
@@ -1317,7 +1324,7 @@ fn get_api_server_(api: String, custom: String) -> String {
             return format!("http://{}", s);
         }
     }
-    "https://admin.rustdesk.com".to_owned()
+    "".to_owned()
 }
 
 #[inline]
@@ -1462,7 +1469,11 @@ fn tcp_proxy_log_target(url: &str) -> String {
 
 #[inline]
 fn get_tcp_proxy_addr() -> String {
-    check_port(Config::get_rendezvous_server(), RENDEZVOUS_PORT)
+    let server = Config::get_rendezvous_server();
+    if server.is_empty() {
+        return String::new();
+    }
+    check_port(server, RENDEZVOUS_PORT)
 }
 
 /// Send an HTTP request via the rendezvous server's TCP proxy using protobuf.
@@ -2809,6 +2820,9 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
 }
 
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
+    if Config::get_rendezvous_server().is_empty() {
+        return None;
+    }
     {
         // One look and one claim of the minute, under one lock: two connections arriving
         // together would otherwise both find it over and both probe.
@@ -3654,5 +3668,36 @@ mod tests {
         // `decode_id_pk` is the same blob minus the fingerprint, so the field is invisible to
         // non-WebRTC handshakes.
         assert_eq!(decode_id_pk(&signed, &pk).unwrap(), (id, their_pk));
+    }
+
+    #[tokio::test]
+    async fn empty_rendezvous_server_disables_admin_fallback_and_ipv6_stun() {
+        assert!(get_api_server_("".to_owned(), "".to_owned()).is_empty());
+
+        struct RendezvousEnvGuard {
+            orig_overwrite: HashMap<String, String>,
+            orig_prod: String,
+        }
+
+        impl Drop for RendezvousEnvGuard {
+            fn drop(&mut self) {
+                *config::OVERWRITE_SETTINGS.write().unwrap() = self.orig_overwrite.clone();
+                *config::PROD_RENDEZVOUS_SERVER.write().unwrap() = self.orig_prod.clone();
+            }
+        }
+
+        let _guard = RendezvousEnvGuard {
+            orig_overwrite: config::OVERWRITE_SETTINGS.read().unwrap().clone(),
+            orig_prod: config::PROD_RENDEZVOUS_SERVER.read().unwrap().clone(),
+        };
+        {
+            let mut overwrite = config::OVERWRITE_SETTINGS.write().unwrap();
+            overwrite.insert("custom-rendezvous-server".to_owned(), String::new());
+            overwrite.insert("rendezvous-servers".to_owned(), String::new());
+        }
+        *config::PROD_RENDEZVOUS_SERVER.write().unwrap() = String::new();
+
+        assert!(Config::get_rendezvous_server().is_empty());
+        assert!(test_ipv6().await.is_none());
     }
 }

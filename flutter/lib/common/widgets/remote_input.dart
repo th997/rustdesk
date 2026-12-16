@@ -12,6 +12,7 @@ import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 
 import './gestures.dart';
+import './two_finger_gesture_utils.dart';
 
 class RawKeyFocusScope extends StatelessWidget {
   final FocusNode? focusNode;
@@ -109,6 +110,8 @@ class _RawTouchGestureDetectorRegionState
   Offset? _lastTapDownPositionForMouseMode;
   // Cache global position for onTap (which lacks position info).
   Offset? _lastTapDownGlobalPosition;
+  final MobileTwoFingerGestureController _twoFingerController =
+      MobileTwoFingerGestureController();
 
   FFI get ffi => widget.ffi;
   FfiModel get ffiModel => widget.ffiModel;
@@ -449,6 +452,7 @@ class _RawTouchGestureDetectorRegionState
   // scale + pan event
   onTwoFingerScaleStart(ScaleStartDetails d) {
     _lastTapDownDetails = null;
+    _twoFingerController.start();
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -472,9 +476,8 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
 
-    if (canvasLocked) return;
-
     if ((isDesktop || isWebDesktop)) {
+      if (canvasLocked) return;
       final scale = ((d.scale - _scale) * 1000).toInt();
       _scale = d.scale;
 
@@ -488,14 +491,30 @@ class _RawTouchGestureDetectorRegionState
       }
     } else {
       // mobile
-      ffi.canvasModel.updateScale(d.scale / _scale, d.focalPoint);
-      _scale = d.scale;
-      ffi.canvasModel.panX(d.focalPointDelta.dx);
-      ffi.canvasModel.panY(d.focalPointDelta.dy);
+      final decision = _twoFingerController.update(
+        scale: d.scale,
+        focalPointDelta: d.focalPointDelta,
+        canvasLocked: canvasLocked,
+        allowMouseScroll: !ffi.ffiModel.isPeerAndroid,
+      );
+      if (decision.scrollSteps != 0) {
+        await inputModel.scroll(decision.scrollSteps);
+      } else {
+        if (decision.scaleFactor != null) {
+          ffi.canvasModel.updateScale(decision.scaleFactor!, d.focalPoint);
+        }
+        if (decision.canvasPanDelta != null) {
+          ffi.canvasModel.panX(decision.canvasPanDelta!.dx);
+          ffi.canvasModel.panY(decision.canvasPanDelta!.dy);
+        }
+      }
     }
   }
 
   onTwoFingerScaleEnd(ScaleEndDetails d) async {
+    final wasScrolling =
+        _twoFingerController.mode == MobileTwoFingerMode.scroll;
+    _twoFingerController.reset();
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -511,7 +530,7 @@ class _RawTouchGestureDetectorRegionState
       // No idea why we need to set the view style to "" here.
       // bind.sessionSetViewStyle(sessionId: sessionId, value: "");
     }
-    if (!isSpecialHoldDragActive) {
+    if (!isSpecialHoldDragActive && (!wasScrolling || _touchModePanStarted)) {
       await inputModel.sendMouse('up', MouseButtons.left);
     }
   }

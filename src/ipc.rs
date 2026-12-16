@@ -849,15 +849,20 @@ impl Drop for CheckIfRestart {
         // and restarting mediator is safe even https proxy is not used.
         let allow_insecure_tls_fallback_changed = self.allow_insecure_tls_fallback
             != Config::get_option(keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK);
+        let rendezvous_servers_changed =
+            self.rendezvous_servers != Config::get_rendezvous_servers();
         if allow_insecure_tls_fallback_changed
             || self.stop_service != Config::get_option("stop-service")
-            || self.rendezvous_servers != Config::get_rendezvous_servers()
+            || rendezvous_servers_changed
             || self.ws != Config::get_option(OPTION_ALLOW_WEBSOCKET)
             || self.disable_udp != Config::get_option(keys::OPTION_DISABLE_UDP)
             || self.api_server != Config::get_option("api-server")
         {
             if allow_insecure_tls_fallback_changed {
                 hbb_common::tls::reset_tls_cache();
+            }
+            if rendezvous_servers_changed && !Config::get_rendezvous_server().is_empty() {
+                crate::test_nat_type();
             }
             RendezvousMediator::restart();
         }
@@ -2084,7 +2089,7 @@ pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>) {
     if let Ok(Some(v)) = get_config_async("rendezvous_server", ms_timeout).await {
         let mut urls = v.split(",");
         let a = urls.next().unwrap_or_default().to_owned();
-        let b: Vec<String> = urls.map(|x| x.to_owned()).collect();
+        let b: Vec<String> = urls.filter(|x| !x.is_empty()).map(|x| x.to_owned()).collect();
         (a, b)
     } else {
         (
@@ -2204,7 +2209,11 @@ pub async fn get_nat_type(ms_timeout: u64) -> i32 {
 
 pub async fn get_rendezvous_servers(ms_timeout: u64) -> Vec<String> {
     if let Ok(Some(v)) = get_config_async("rendezvous_servers", ms_timeout).await {
-        return v.split(',').map(|x| x.to_owned()).collect();
+        return v
+            .split(',')
+            .filter(|x| !x.is_empty())
+            .map(|x| x.to_owned())
+            .collect();
     }
     return Config::get_rendezvous_servers();
 }
