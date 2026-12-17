@@ -2073,6 +2073,9 @@ impl Connection<'_> {
             if crate::platform::current_is_wayland() {
                 platform_additions.insert("is_wayland".into(), json!(true));
             }
+            if crate::mobile_vdisplay::is_supported() {
+                platform_additions.insert("support_mobile_vdisplay".into(), json!(true));
+            }
         }
         #[cfg(target_os = "windows")]
         {
@@ -2094,6 +2097,9 @@ impl Connection<'_> {
                 "supported_privacy_mode_impl".into(),
                 json!(privacy_mode::get_supported_privacy_mode_impl()),
             );
+            if crate::mobile_vdisplay::is_supported() {
+                platform_additions.insert("support_mobile_vdisplay".into(), json!(true));
+            }
         }
 
         #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
@@ -4234,6 +4240,36 @@ impl Connection<'_> {
                         {
                             if let Some(msg) = input_service::cursor_data_message(id) {
                                 self.send((*msg).clone()).await;
+                            }
+                        }
+                    }
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    Some(misc::Union::PluginRequest(pr))
+                        if pr.id == crate::mobile_vdisplay::PLUGIN_ID =>
+                    {
+                        if self.is_remote() && self.peer_keyboard_enabled() {
+                            let content = pr.content.to_vec();
+                            match tokio::task::spawn_blocking(move || {
+                                crate::mobile_vdisplay::handle_command_json(&content)
+                            })
+                            .await
+                            {
+                                Ok(replies) => {
+                                    for reply in replies {
+                                        let mut misc = Misc::new();
+                                        misc.set_plugin_request(PluginRequest {
+                                            id: crate::mobile_vdisplay::PLUGIN_ID.to_string(),
+                                            content: reply.into_bytes().into(),
+                                            ..Default::default()
+                                        });
+                                        let mut msg_out = Message::new();
+                                        msg_out.set_misc(misc);
+                                        self.send(msg_out).await;
+                                    }
+                                }
+                                Err(e) => {
+                                    log::error!("mobile_vdisplay task join error: {e}");
+                                }
                             }
                         }
                     }
@@ -7343,6 +7379,10 @@ mod raii {
                 }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 display_service::restore_resolutions();
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                std::thread::spawn(|| {
+                    crate::mobile_vdisplay::cleanup_all();
+                });
                 #[cfg(windows)]
                 let _ = virtual_display_manager::reset_all();
                 #[cfg(target_os = "linux")]

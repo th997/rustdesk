@@ -74,6 +74,8 @@ pub mod clipboard_file;
 
 pub mod privacy_mode;
 
+pub mod mobile_vdisplay;
+
 #[cfg(windows)]
 pub mod virtual_display_manager;
 

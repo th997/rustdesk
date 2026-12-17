@@ -25,6 +25,7 @@ import '../../models/shortcut_model.dart';
 import '../../utils/image.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
+import '../widgets/mobile_vdisplay_utils.dart';
 
 final initText = '1' * 1024;
 
@@ -95,6 +96,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Orientation? _currentOrientation;
   final _uniqueKey = UniqueKey();
   Timer? _iosKeyboardWorkaroundTimer;
+  Timer? _mobileVDisplayResizeTimer;
+  Timer? _orientationUpdateTimer;
+  MobileVDisplaySize? _lastSentVDisplaySize;
+  Size? _lastVDisplayWindowSize;
+  Size? _mobileBodyViewport;
 
   final _blockableOverlayState = BlockableOverlayState();
 
@@ -105,7 +111,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   var _showEdit = false; // use soft keyboard
 
   Worker? _waylandKeyboardGateWorker;
+  Worker? _mobileWindowPickerWorker;
   bool _waylandKeyboardGateInitialized = false;
+  bool _isWindowPickerOpen = false;
 
   InputModel get inputModel => gFFI.inputModel;
   SessionID get sessionId => gFFI.sessionId;
@@ -182,6 +190,21 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (gFFI.ffiModel.pi.isSet.value) {
       _initWaylandKeyboardGateIfNeeded();
     }
+    _mobileWindowPickerWorker =
+        ever(gFFI.ffiModel.mobileWindowPickerTrigger, (int _) {
+      if (mounted &&
+          !isWebDesktop &&
+          gFFI.ffiModel.mobileVDisplayActive.value &&
+          !_isWindowPickerOpen) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              gFFI.ffiModel.mobileVDisplayActive.value &&
+              !_isWindowPickerOpen) {
+            _showMobileWindowPicker(autoOpened: true);
+          }
+        });
+      }
+    });
   }
 
   @override
@@ -207,10 +230,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _physicalFocusNode.dispose();
     clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
     _waylandKeyboardGateWorker?.dispose();
+    _mobileWindowPickerWorker?.dispose();
     inputModel.keyboardInputAllowed = true;
     await gFFI.close();
     _timer?.cancel();
     _iosKeyboardWorkaroundTimer?.cancel();
+    _mobileVDisplayResizeTimer?.cancel();
+    _orientationUpdateTimer?.cancel();
     gFFI.dialogManager.dismissAll();
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
         overlays: SystemUiOverlay.values);
@@ -482,17 +508,22 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
-  Widget _bottomWidget() => _showGestureHelp
-      ? getGestureHelp()
-      : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
-          ? getBottomAppBar()
-          : Offstage());
+  Widget _bottomWidget(bool keyboardIsVisible) =>
+      (keyboardIsVisible && gFFI.ffiModel.mobileVDisplayActive.value)
+          ? Offstage()
+          : _showGestureHelp
+              ? getGestureHelp()
+              : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
+                  ? getBottomAppBar()
+                  : Offstage());
 
   @override
   Widget build(BuildContext context) {
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
     final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
+    final viewInsetBottom = MediaQuery.viewInsetsOf(context).bottom;
+    final windowOrientation = MediaQuery.orientationOf(context);
 
     return WillPopScope(
       onWillPop: () async {
@@ -539,7 +570,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                           gFFI.ffiModel.tryShowAndroidActionsOverlay();
                           return Offstage();
                         }(),
-                  _bottomWidget(),
+                  _bottomWidget(keyboardIsVisible),
                   gFFI.ffiModel.pi.isSet.isFalse
                       ? emptyOverlay(MyTheme.canvasColor)
                       : Offstage(),
@@ -554,27 +585,56 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     child: isWebDesktop
                         ? getBodyForDesktopWithListener()
                         : SafeArea(
-                            child:
-                                OrientationBuilder(builder: (ctx, orientation) {
-                              if (_currentOrientation != orientation) {
-                                Timer(const Duration(milliseconds: 200), () {
-                                  gFFI.dialogManager
-                                      .resetMobileActionsOverlay(ffi: gFFI);
-                                  _currentOrientation = orientation;
-                                  gFFI.canvasModel.updateViewStyle();
+                            child: LayoutBuilder(
+                              builder: (layoutCtx, constraints) {
+                                _onMobileBodyLayout(
+                                  constraints.biggest,
+                                  viewInsetBottom: viewInsetBottom,
+                                  keyboardVisible: keyboardIsVisible ||
+                                      keyboardVisibilityController.isVisible,
+                                );
+                                return OrientationBuilder(
+                                    builder: (ctx, orientation) {
+                                  if (gFFI.ffiModel.mobileVDisplayActive.value) {
+                                    if (_currentOrientation !=
+                                        windowOrientation) {
+                                      _currentOrientation = windowOrientation;
+                                      _orientationUpdateTimer?.cancel();
+                                      _orientationUpdateTimer = Timer(
+                                          const Duration(milliseconds: 200),
+                                          () {
+                                        if (!mounted) return;
+                                        gFFI.dialogManager
+                                            .resetMobileActionsOverlay(
+                                                ffi: gFFI);
+                                        gFFI.canvasModel.updateViewStyle();
+                                      });
+                                    }
+                                  } else if (_currentOrientation !=
+                                      orientation) {
+                                    Timer(const Duration(milliseconds: 200),
+                                        () {
+                                      gFFI.dialogManager
+                                          .resetMobileActionsOverlay(
+                                              ffi: gFFI);
+                                      _currentOrientation = orientation;
+                                      gFFI.canvasModel.updateViewStyle();
+                                    });
+                                  }
+                                  return Container(
+                                    color: MyTheme.canvasColor,
+                                    child: withKeyHelpTools(
+                                        inputModel.isPhysicalMouse.value
+                                            ? getBodyForMobile()
+                                            : RawTouchGestureDetectorRegion(
+                                                child: getBodyForMobile(),
+                                                ffi: gFFI,
+                                              ),
+                                        keyboardIsVisible: keyboardIsVisible),
+                                  );
                                 });
-                              }
-                              return Container(
-                                color: MyTheme.canvasColor,
-                                child: withKeyHelpTools(
-                                    inputModel.isPhysicalMouse.value
-                                        ? getBodyForMobile()
-                                        : RawTouchGestureDetectorRegion(
-                                            child: getBodyForMobile(),
-                                            ffi: gFFI,
-                                          )),
-                              );
-                            }),
+                              },
+                            ),
                           ),
                   );
                 })
@@ -603,8 +663,237 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
   }
 
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    if (!isWebDesktop && gFFI.ffiModel.mobileVDisplayActive.value) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _scheduleMobileVDisplayResize(context);
+        }
+      });
+    }
+  }
+
+  void _onMobileBodyLayout(
+    Size size, {
+    required double viewInsetBottom,
+    required bool keyboardVisible,
+  }) {
+    if (!shouldUpdateMobileBodyViewport(
+      size: size,
+      viewInsetBottom: viewInsetBottom,
+      keyboardVisible: keyboardVisible,
+    )) {
+      return;
+    }
+    if (_mobileBodyViewport != null &&
+        (_mobileBodyViewport!.width - size.width).abs() < 1.0 &&
+        (_mobileBodyViewport!.height - size.height).abs() < 1.0) {
+      return;
+    }
+    _mobileBodyViewport = size;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        gFFI.canvasModel.setMobileVDisplayViewport(size);
+      }
+    });
+  }
+
+  MobileVDisplaySize _computeCurrentMobileVDisplaySize(BuildContext ctx) {
+    final vp = _mobileBodyViewport;
+    if (vp != null && vp.width > 0 && vp.height > 0) {
+      return computeMobileVDisplaySize(vp.width, vp.height);
+    }
+    final mq = MediaQuery.of(ctx);
+    final safeW = (mq.size.width - mq.padding.horizontal).clamp(1.0, 10000.0);
+    final safeH = (mq.size.height - mq.padding.vertical).clamp(1.0, 10000.0);
+    return computeMobileVDisplaySize(safeW, safeH);
+  }
+
+  void _toggleMobileVDisplay() {
+    final ffi = gFFI.ffiModel;
+    if (ffi.mobileVDisplayBusy.value) {
+      return;
+    }
+    if (ffi.mobileVDisplayActive.value) {
+      _mobileVDisplayResizeTimer?.cancel();
+      _lastSentVDisplaySize = null;
+      _lastVDisplayWindowSize = null;
+      ffi.disableMobileVDisplay(sessionId, widget.id);
+    } else {
+      _lastVDisplayWindowSize = MediaQuery.of(context).size;
+      final target = _computeCurrentMobileVDisplaySize(context);
+      _lastSentVDisplaySize = target;
+      ffi.mobileVDisplayBusy.value = true;
+      ffi.sendMobileVDisplayCmd({
+        'cmd': 'enable',
+        'width': target.width,
+        'height': target.height,
+      });
+    }
+  }
+
+  void _scheduleMobileVDisplayResize(BuildContext ctx) {
+    final ffi = gFFI.ffiModel;
+    if (!ffi.mobileVDisplayActive.value) {
+      return;
+    }
+    final windowSize = MediaQuery.of(ctx).size;
+    if (!shouldResizeMobileVDisplayForWindowSize(
+        _lastVDisplayWindowSize, windowSize)) {
+      return;
+    }
+    _mobileVDisplayResizeTimer?.cancel();
+    _mobileVDisplayResizeTimer = Timer(const Duration(milliseconds: 600), () {
+      if (!mounted || !gFFI.ffiModel.mobileVDisplayActive.value) {
+        return;
+      }
+      final latestWindowSize = MediaQuery.of(context).size;
+      if (!shouldResizeMobileVDisplayForWindowSize(
+          _lastVDisplayWindowSize, latestWindowSize)) {
+        return;
+      }
+      _lastVDisplayWindowSize = latestWindowSize;
+      final next = _computeCurrentMobileVDisplaySize(context);
+      if (!shouldResizeMobileVDisplay(_lastSentVDisplaySize, next)) {
+        return;
+      }
+      _lastSentVDisplaySize = next;
+      gFFI.ffiModel.sendMobileVDisplayCmd({
+        'cmd': 'resize',
+        'width': next.width,
+        'height': next.height,
+      });
+    });
+  }
+
+  void _showMobileWindowPicker({bool autoOpened = false}) {
+    final ffi = gFFI.ffiModel;
+    if (_isWindowPickerOpen) {
+      return;
+    }
+    _isWindowPickerOpen = true;
+    ffi.sendMobileVDisplayCmd({'cmd': 'list_windows'});
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      barrierColor: Colors.black26,
+      builder: (sheetCtx) {
+        final heightFactor = autoOpened ? 0.42 : 0.55;
+        return SafeArea(
+          child: SizedBox(
+            height: MediaQuery.of(sheetCtx).size.height * heightFactor,
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.apps, size: 20),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          '切换应用窗口',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.refresh),
+                        tooltip: '刷新窗口列表',
+                        onPressed: () {
+                          ffi.sendMobileVDisplayCmd({'cmd': 'list_windows'});
+                        },
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close),
+                        tooltip: '关闭',
+                        onPressed: () => Navigator.of(sheetCtx).pop(),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: Obx(() {
+                    final windows = ffi.mobileRemoteWindows;
+                    final focusedId = ffi.mobileFocusedWindowId.value;
+                    if (windows.isEmpty) {
+                      return const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Text('暂无可切换的应用窗口，请先在远程桌面打开应用'),
+                        ),
+                      );
+                    }
+                    return ListView.separated(
+                      itemCount: windows.length,
+                      separatorBuilder: (_, __) => const Divider(height: 1),
+                      itemBuilder: (ctx, i) {
+                        final w = windows[i];
+                        final isCurrent = w.id == focusedId || w.onVDisplay;
+                        return ListTile(
+                          leading: Icon(
+                            isCurrent
+                                ? Icons.phone_android
+                                : Icons.desktop_windows,
+                            color: isCurrent ? MyTheme.accent : null,
+                          ),
+                          title: Text(
+                            w.title.isNotEmpty ? w.title : w.app,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            isCurrent ? '${w.app} · 当前手机屏' : w.app,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: isCurrent
+                              ? IconButton(
+                                  icon: const Icon(Icons.reply),
+                                  tooltip: '移回主屏',
+                                  onPressed: () {
+                                    ffi.sendMobileVDisplayCmd({
+                                      'cmd': 'return_window',
+                                      'window_id': w.id,
+                                    });
+                                  },
+                                )
+                              : null,
+                          onTap: () {
+                            ffi.sendMobileVDisplayCmd({
+                              'cmd': 'focus_window',
+                              'window_id': w.id,
+                            });
+                            Navigator.of(sheetCtx).pop();
+                          },
+                        );
+                      },
+                    );
+                  }),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    ).whenComplete(() {
+      _isWindowPickerOpen = false;
+    });
+  }
+
   Widget getBottomAppBar() {
     final ffiModel = Provider.of<FfiModel>(context);
+    final showMobileVDisplayControls = !isWebDesktop &&
+        !ffiModel.viewOnly &&
+        ffiModel.keyboard &&
+        ffiModel.pi.supportMobileVDisplay;
     return BottomAppBar(
       elevation: 10,
       color: MyTheme.accent,
@@ -612,88 +901,125 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         mainAxisSize: MainAxisSize.max,
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: <Widget>[
-          Row(
-              children: <Widget>[
-                    IconButton(
-                      color: Colors.white,
-                      icon: Icon(Icons.clear),
-                      onPressed: () {
-                        clientClose(sessionId, gFFI);
-                      },
-                    ),
-                    if (bind.mainGetBuildinOption(
-                            key: kOptionHideToolbarDisplaySettings) !=
-                        'Y')
-                      IconButton(
-                        color: Colors.white,
-                        icon: Icon(Icons.tv),
-                        onPressed: () {
-                          setState(() => _showEdit = false);
-                          showOptions(context, widget.id, gFFI.dialogManager);
-                        },
-                      )
-                  ] +
-                  (isWebDesktop || ffiModel.viewOnly || !ffiModel.keyboard
-                      ? []
-                      : gFFI.ffiModel.isPeerAndroid
-                          ? [
-                              IconButton(
-                                  color: Colors.white,
-                                  icon: Icon(Icons.keyboard),
-                                  onPressed: openKeyboard),
-                              IconButton(
-                                color: Colors.white,
-                                icon: const Icon(Icons.build),
-                                onPressed: () => gFFI.dialogManager
-                                    .toggleMobileActionsOverlay(ffi: gFFI),
-                              )
-                            ]
-                          : [
-                              IconButton(
-                                  color: Colors.white,
-                                  icon: Icon(Icons.keyboard),
-                                  onPressed: openKeyboard),
-                              if (bind.mainGetBuildinOption(
-                                      key: kOptionHideToolbarKeyboardSettings) !=
-                                  'Y')
-                                IconButton(
-                                  color: Colors.white,
-                                  icon: Icon(gFFI.ffiModel.touchMode
-                                      ? Icons.touch_app
-                                      : Icons.mouse),
-                                  onPressed: () => setState(
-                                      () => _showGestureHelp = !_showGestureHelp),
-                                ),
-                            ]) +
-                  (isWeb
-                      ? []
-                      : <Widget>[
-                          futureBuilder(
-                              future: gFFI.invokeMethod(
-                                  "get_value", "KEY_IS_SUPPORT_VOICE_CALL"),
-                              hasData: (isSupportVoiceCall) => IconButton(
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                  children: <Widget>[
+                        IconButton(
+                          color: Colors.white,
+                          icon: Icon(Icons.clear),
+                          onPressed: () {
+                            clientClose(sessionId, gFFI);
+                          },
+                        ),
+                        if (bind.mainGetBuildinOption(
+                                key: kOptionHideToolbarDisplaySettings) !=
+                            'Y')
+                          IconButton(
+                            color: Colors.white,
+                            icon: Icon(Icons.tv),
+                            onPressed: () {
+                              setState(() => _showEdit = false);
+                              showOptions(
+                                  context, widget.id, gFFI.dialogManager);
+                            },
+                          )
+                      ] +
+                      (isWebDesktop || ffiModel.viewOnly || !ffiModel.keyboard
+                          ? []
+                          : gFFI.ffiModel.isPeerAndroid
+                              ? [
+                                  IconButton(
+                                      color: Colors.white,
+                                      icon: Icon(Icons.keyboard),
+                                      onPressed: openKeyboard),
+                                  IconButton(
                                     color: Colors.white,
-                                    icon: isAndroid && isSupportVoiceCall
-                                        ? SvgPicture.asset('assets/chat.svg',
-                                            colorFilter: ColorFilter.mode(
-                                                Colors.white, BlendMode.srcIn))
-                                        : Icon(Icons.message),
-                                    onPressed: () =>
-                                        isAndroid && isSupportVoiceCall
+                                    icon: const Icon(Icons.build),
+                                    onPressed: () => gFFI.dialogManager
+                                        .toggleMobileActionsOverlay(ffi: gFFI),
+                                  )
+                                ]
+                              : [
+                                  IconButton(
+                                      color: Colors.white,
+                                      icon: Icon(Icons.keyboard),
+                                      onPressed: openKeyboard),
+                                  if (bind.mainGetBuildinOption(
+                                          key:
+                                              kOptionHideToolbarKeyboardSettings) !=
+                                      'Y')
+                                    IconButton(
+                                      color: Colors.white,
+                                      icon: Icon(gFFI.ffiModel.touchMode
+                                          ? Icons.touch_app
+                                          : Icons.mouse),
+                                      onPressed: () => setState(() =>
+                                          _showGestureHelp = !_showGestureHelp),
+                                    ),
+                                ]) +
+                      (showMobileVDisplayControls
+                          ? <Widget>[
+                              Obx(() => Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      IconButton(
+                                        color: ffiModel
+                                                .mobileVDisplayActive.value
+                                            ? Colors.amberAccent
+                                            : Colors.white,
+                                        icon: const Icon(Icons.fit_screen),
+                                        tooltip: '手机适配屏',
+                                        onPressed:
+                                            ffiModel.mobileVDisplayBusy.value
+                                                ? null
+                                                : _toggleMobileVDisplay,
+                                      ),
+                                      if (ffiModel.mobileVDisplayActive.value)
+                                        IconButton(
+                                          color: Colors.white,
+                                          icon: const Icon(Icons.apps),
+                                          tooltip: '应用窗口',
+                                          onPressed: _showMobileWindowPicker,
+                                        ),
+                                    ],
+                                  )),
+                            ]
+                          : const <Widget>[]) +
+                      (isWeb
+                          ? []
+                          : <Widget>[
+                              futureBuilder(
+                                  future: gFFI.invokeMethod(
+                                      "get_value", "KEY_IS_SUPPORT_VOICE_CALL"),
+                                  hasData: (isSupportVoiceCall) => IconButton(
+                                        color: Colors.white,
+                                        icon: isAndroid && isSupportVoiceCall
+                                            ? SvgPicture.asset(
+                                                'assets/chat.svg',
+                                                colorFilter: ColorFilter.mode(
+                                                    Colors.white,
+                                                    BlendMode.srcIn))
+                                            : Icon(Icons.message),
+                                        onPressed: () => isAndroid &&
+                                                isSupportVoiceCall
                                             ? showChatOptions(widget.id)
                                             : onPressedTextChat(widget.id),
-                                  ))
-                        ]) +
-                  [
-                    IconButton(
-                      color: Colors.white,
-                      icon: Icon(Icons.more_vert),
-                      onPressed: () {
-                        setState(() => _showEdit = false);
-                        showActions(widget.id);
-                      },
-                    ),
-                  ]),
+                                      ))
+                            ]) +
+                      [
+                        IconButton(
+                          color: Colors.white,
+                          icon: Icon(Icons.more_vert),
+                          onPressed: () {
+                            setState(() => _showEdit = false);
+                            showActions(widget.id);
+                          },
+                        ),
+                      ]),
+            ),
+          ),
           Obx(() => IconButton(
                 color: Colors.white,
                 icon: Icon(Icons.expand_more),
@@ -717,8 +1043,25 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   // also reach the canvas recognizers, which would send it to the remote as a mouse event.
   // The cursor and the touch-mode virtual mouse stay above the bar, as they were inside the canvas
   // stack. The mouse-mode virtual mouse stays inside the region: see getBodyForMobile.
-  Widget withKeyHelpTools(Widget body) => Stack(children: [
-        Positioned.fill(child: body),
+  Widget withKeyHelpTools(Widget body, {bool keyboardIsVisible = false}) =>
+      Stack(children: [
+        Positioned.fill(
+          child: Obx(() => ClipRect(
+                clipBehavior: gFFI.ffiModel.mobileVDisplayActive.value
+                    ? Clip.hardEdge
+                    : Clip.none,
+                child: body,
+              )),
+        ),
+        if (!isWebDesktop && !_showBar && !keyboardIsVisible)
+          Positioned(
+            top: 10,
+            left: 10,
+            child: MobileVDisplaySwitchPill(
+              active: gFFI.ffiModel.mobileVDisplayActive,
+              onTap: _showMobileWindowPicker,
+            ),
+          ),
         Obx(() {
           final chatKeyboardRequested =
               gFFI.chatModel.softKeyboardRequested.value;
@@ -1015,7 +1358,7 @@ class KeyHelpTools extends StatefulWidget {
 }
 
 class _KeyHelpToolsState extends State<KeyHelpTools> {
-  var _more = true;
+  var _more = false;
   var _fn = false;
   var _pin = false;
   final _keyboardVisibilityController = KeyboardVisibilityController();
@@ -1211,7 +1554,11 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
         key: _key,
         color: Color(0xAA000000),
         padding: EdgeInsets.only(
-            top: _keyboardVisibilityController.isVisible ? 24 : 4, bottom: 8),
+            top: (_keyboardVisibilityController.isVisible &&
+                    !gFFI.ffiModel.mobileVDisplayActive.value)
+                ? 24
+                : 4,
+            bottom: gFFI.ffiModel.mobileVDisplayActive.value ? 4 : 8),
         child: Wrap(
           spacing: space,
           runSpacing: space,
@@ -1240,6 +1587,25 @@ class ImagePaint extends StatelessWidget {
       }
     }
     final adjust = c.getAdjustY();
+    if (isMobile && ffiModel.mobileVDisplayActive.value && m.image != null) {
+      final transition = computeMobileVDisplayTransitionPaint(
+        imageWidth: m.image!.width,
+        imageHeight: m.image!.height,
+        displayWidth: c.getDisplayWidth(),
+        displayHeight: c.getDisplayHeight(),
+        viewportSize: c.size,
+      );
+      if (transition != null) {
+        return CustomPaint(
+          painter: ImagePainter(
+            image: m.image,
+            x: transition.x / transition.scale,
+            y: (transition.y + adjust) / transition.scale,
+            scale: transition.scale,
+          ),
+        );
+      }
+    }
     return CustomPaint(
       painter: ImagePainter(
           image: m.image, x: c.x / s, y: (c.y + adjust) / s, scale: s),

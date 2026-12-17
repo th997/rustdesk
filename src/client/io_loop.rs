@@ -2496,6 +2496,13 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(misc::Union::FollowCurrentDisplay(d_idx)) => {
                         self.handler.set_current_display(d_idx);
                     }
+                    Some(misc::Union::PluginRequest(pr))
+                        if pr.id == crate::mobile_vdisplay::PLUGIN_ID =>
+                    {
+                        if let Ok(data) = std::str::from_utf8(&pr.content) {
+                            self.handler.on_mobile_vdisplay_event(data);
+                        }
+                    }
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {

@@ -1,8 +1,11 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
 #include <Security/Authorization.h>
 #include <Security/AuthorizationTags.h>
+#include <dlfcn.h>
+#include <unistd.h>
 
 #include <CoreGraphics/CoreGraphics.h>
 #include <vector>
@@ -923,5 +926,551 @@ extern "C" bool MacSetPrivacyMode(bool on) {
 
     } else {
         return TurnOffPrivacyModeInternal();
+    }
+}
+
+@interface NSObject (RDeskCGVirtualDisplaySPI)
+- (void)setName:(NSString *)name;
+- (void)setMaxPixelsWide:(unsigned int)w;
+- (void)setMaxPixelsHigh:(unsigned int)h;
+- (void)setSizeInMillimeters:(CGSize)size;
+- (void)setVendorID:(unsigned int)vid;
+- (void)setProductID:(unsigned int)pid;
+- (void)setSerialNum:(unsigned int)serial;
+- (void)setRedPrimary:(CGPoint)pt;
+- (void)setGreenPrimary:(CGPoint)pt;
+- (void)setBluePrimary:(CGPoint)pt;
+- (void)setWhitePoint:(CGPoint)pt;
+- (void)setQueue:(dispatch_queue_t)queue;
+- (void)setTerminationHandler:(void (^)(id, id))handler;
+- (id)initWithWidth:(unsigned int)w height:(unsigned int)h refreshRate:(double)rate;
+- (void)setHiDPI:(unsigned int)hidpi;
+- (void)setRotation:(unsigned int)rot;
+- (void)setModes:(NSArray *)modes;
+- (id)initWithDescriptor:(id)desc;
+- (BOOL)applySettings:(id)settings;
+- (unsigned int)displayID;
+@end
+
+static std::mutex g_vdisplayMutex;
+static id g_virtualDisplay = nil;
+static dispatch_queue_t g_vdisplayQueue = NULL;
+
+extern "C" bool MacVirtualDisplaySupported() {
+    @autoreleasepool {
+        return NSClassFromString(@"CGVirtualDisplayDescriptor") != nil &&
+               NSClassFromString(@"CGVirtualDisplay") != nil &&
+               NSClassFromString(@"CGVirtualDisplaySettings") != nil &&
+               NSClassFromString(@"CGVirtualDisplayMode") != nil;
+    }
+}
+
+extern "C" bool MacIsAccessibilityTrusted() {
+    return AXIsProcessTrusted();
+}
+
+extern "C" bool MacVirtualDisplayEnable(uint32_t width, uint32_t height, uint32_t *out_display_id) {
+    if (!out_display_id || width == 0 || height == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_vdisplayMutex);
+    @autoreleasepool {
+        Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
+        Class dispCls = NSClassFromString(@"CGVirtualDisplay");
+        Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
+        Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
+        if (!descCls || !dispCls || !settingsCls || !modeCls) {
+            return false;
+        }
+
+        id mode = [[modeCls alloc] initWithWidth:width height:height refreshRate:60.0];
+        if (!mode) {
+            return false;
+        }
+        id settings = [[settingsCls alloc] init];
+        if (!settings) {
+            [mode release];
+            return false;
+        }
+        [settings setHiDPI:0];
+        [settings setRotation:0];
+        [settings setModes:[NSArray arrayWithObject:mode]];
+
+        if (g_virtualDisplay != nil) {
+            if ([g_virtualDisplay applySettings:settings]) {
+                *out_display_id = [g_virtualDisplay displayID];
+                [settings release];
+                [mode release];
+                return true;
+            }
+            [g_virtualDisplay release];
+            g_virtualDisplay = nil;
+        }
+
+        if (!g_vdisplayQueue) {
+            g_vdisplayQueue = dispatch_queue_create("com.rdesk.vdisplay", DISPATCH_QUEUE_SERIAL);
+        }
+
+        id desc = [[descCls alloc] init];
+        if (!desc) {
+            [settings release];
+            [mode release];
+            return false;
+        }
+        [desc setName:@"RDesk Virtual"];
+        [desc setMaxPixelsWide:3840];
+        [desc setMaxPixelsHigh:3840];
+        [desc setSizeInMillimeters:CGSizeMake(180.0, 180.0)];
+        [desc setVendorID:0x1234];
+        [desc setProductID:0x5678];
+        [desc setSerialNum:0x0001];
+        [desc setRedPrimary:CGPointMake(0.64, 0.33)];
+        [desc setGreenPrimary:CGPointMake(0.30, 0.60)];
+        [desc setBluePrimary:CGPointMake(0.15, 0.06)];
+        [desc setWhitePoint:CGPointMake(0.3127, 0.3290)];
+        if (g_vdisplayQueue) {
+            [desc setQueue:g_vdisplayQueue];
+        }
+        [desc setTerminationHandler:^(id disp, id err) {
+            (void)disp;
+            (void)err;
+        }];
+
+        id disp = [[dispCls alloc] initWithDescriptor:desc];
+        [desc release];
+        if (!disp) {
+            [settings release];
+            [mode release];
+            return false;
+        }
+
+        BOOL applied = [disp applySettings:settings];
+        [settings release];
+        [mode release];
+        if (!applied) {
+            [disp release];
+            return false;
+        }
+
+        g_virtualDisplay = disp;
+        *out_display_id = [disp displayID];
+        return true;
+    }
+}
+
+extern "C" void MacVirtualDisplayDisable() {
+    std::lock_guard<std::mutex> lock(g_vdisplayMutex);
+    @autoreleasepool {
+        if (g_virtualDisplay != nil) {
+            [g_virtualDisplay release];
+            g_virtualDisplay = nil;
+        }
+    }
+}
+
+extern "C" bool MacVirtualDisplayForceMode(uint32_t display_id, uint32_t width, uint32_t height) {
+    if (display_id == 0 || width == 0 || height == 0) {
+        return false;
+    }
+    @autoreleasepool {
+        NSDictionary *opts = @{ (id)kCGDisplayShowDuplicateLowResolutionModes: @YES };
+        CFArrayRef modes = CGDisplayCopyAllDisplayModes(display_id, (CFDictionaryRef)opts);
+        if (!modes) {
+            return false;
+        }
+        CGDisplayModeRef target = NULL;
+        CFIndex count = CFArrayGetCount(modes);
+        for (CFIndex i = 0; i < count; i++) {
+            CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+            if (m && CGDisplayModeGetWidth(m) == width && CGDisplayModeGetHeight(m) == height) {
+                target = m;
+                break;
+            }
+        }
+        bool ok = false;
+        if (target) {
+            ok = (CGDisplaySetDisplayMode(display_id, target, NULL) == kCGErrorSuccess);
+        }
+        CFRelease(modes);
+        return ok;
+    }
+}
+
+extern "C" bool MacGetDisplayVisibleBounds(
+    uint32_t display_id,
+    int32_t *out_x,
+    int32_t *out_y,
+    int32_t *out_w,
+    int32_t *out_h
+) {
+    if (!out_x || !out_y || !out_w || !out_h) {
+        return false;
+    }
+    CGRect cgBounds = CGDisplayBounds(display_id);
+    if (CGRectIsEmpty(cgBounds)) {
+        return false;
+    }
+    CGRect mainCgBounds = CGDisplayBounds(CGMainDisplayID());
+    *out_x = (int32_t)llround(cgBounds.origin.x);
+    if (cgBounds.size.height > 100.0) {
+        *out_y = (int32_t)llround(cgBounds.origin.y + 25.0);
+        *out_w = (int32_t)llround(cgBounds.size.width);
+        *out_h = (int32_t)llround(cgBounds.size.height - 25.0);
+    } else {
+        *out_y = (int32_t)llround(cgBounds.origin.y);
+        *out_w = (int32_t)llround(cgBounds.size.width);
+        *out_h = (int32_t)llround(cgBounds.size.height);
+    }
+
+    @autoreleasepool {
+        double mainHeight = mainCgBounds.size.height;
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        if ([screens count] > 0 && fabs([screens[0] frame].size.height - mainHeight) <= 2.0) {
+            for (NSScreen *screen in screens) {
+                NSNumber *screenNumber = [[screen deviceDescription] objectForKey:@"NSScreenNumber"];
+                if (screenNumber && [screenNumber unsignedIntValue] == display_id) {
+                    NSRect sf = [screen frame];
+                    NSRect vf = [screen visibleFrame];
+                    if (fabs(sf.size.width - cgBounds.size.width) <= 2.0 &&
+                        fabs(sf.size.height - cgBounds.size.height) <= 2.0 &&
+                        fabs(sf.origin.x - cgBounds.origin.x) <= 2.0 &&
+                        vf.size.width > 0 && vf.size.height > 0 && mainHeight > 0) {
+                        *out_x = (int32_t)llround(vf.origin.x);
+                        *out_y = (int32_t)llround(mainHeight - (vf.origin.y + vf.size.height));
+                        *out_w = (int32_t)llround(vf.size.width);
+                        *out_h = (int32_t)llround(vf.size.height);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+extern "C" char *MacListAppWindowsJson() {
+    @autoreleasepool {
+        CFArrayRef list = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (!list) {
+            return strdup("[]");
+        }
+        pid_t selfPid = getpid();
+        NSMutableArray *items = [NSMutableArray array];
+        NSArray *arr = (NSArray *)list;
+        for (NSDictionary *win in arr) {
+            NSNumber *layerNum = [win objectForKey:(NSString *)kCGWindowLayer];
+            if (!layerNum || [layerNum intValue] != 0) {
+                continue;
+            }
+            NSNumber *pidNum = [win objectForKey:(NSString *)kCGWindowOwnerPID];
+            if (!pidNum || [pidNum intValue] == selfPid) {
+                continue;
+            }
+            NSNumber *alphaNum = [win objectForKey:(NSString *)kCGWindowAlpha];
+            if (alphaNum && [alphaNum doubleValue] <= 0.01) {
+                continue;
+            }
+            NSDictionary *boundsDict = [win objectForKey:(NSString *)kCGWindowBounds];
+            CGRect rect = CGRectZero;
+            if (!boundsDict || !CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)boundsDict, &rect)) {
+                continue;
+            }
+            if (rect.size.width < 50 || rect.size.height < 50) {
+                continue;
+            }
+            NSString *owner = [win objectForKey:(NSString *)kCGWindowOwnerName] ?: @"";
+            if ([owner isEqualToString:@"Window Server"] ||
+                [owner isEqualToString:@"Dock"] ||
+                [owner isEqualToString:@"Control Center"] ||
+                [owner isEqualToString:@"Notification Center"] ||
+                [owner isEqualToString:@"SystemUIServer"] ||
+                [owner isEqualToString:@"Spotlight"] ||
+                [owner isEqualToString:@"RDesk"] ||
+                [owner isEqualToString:@"RustDesk"]) {
+                continue;
+            }
+            NSString *title = [win objectForKey:(NSString *)kCGWindowName] ?: @"";
+            if (title.length == 0) {
+                NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:[pidNum intValue]];
+                if (!app || [app activationPolicy] != NSApplicationActivationPolicyRegular) {
+                    continue;
+                }
+                title = owner;
+            }
+            NSNumber *winIdNum = [win objectForKey:(NSString *)kCGWindowNumber];
+            if (!winIdNum) {
+                continue;
+            }
+            [items addObject:@{
+                @"id": [NSNumber numberWithUnsignedInt:[winIdNum unsignedIntValue]],
+                @"pid": pidNum,
+                @"app": owner,
+                @"title": title,
+                @"x": [NSNumber numberWithInt:(int)llround(rect.origin.x)],
+                @"y": [NSNumber numberWithInt:(int)llround(rect.origin.y)],
+                @"w": [NSNumber numberWithUnsignedInt:(unsigned int)llround(rect.size.width)],
+                @"h": [NSNumber numberWithUnsignedInt:(unsigned int)llround(rect.size.height)],
+            }];
+        }
+        CFRelease(list);
+
+        NSError *err = nil;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:items options:0 error:&err];
+        if (!data || err) {
+            return strdup("[]");
+        }
+        NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (!str) {
+            return strdup("[]");
+        }
+        char *cstr = strdup([str UTF8String]);
+        [str release];
+        return cstr;
+    }
+}
+
+extern "C" bool MacMoveResizeWindow(
+    uint32_t window_id,
+    int32_t x,
+    int32_t y,
+    int32_t w,
+    int32_t h,
+    bool activate
+) {
+    if (!AXIsProcessTrusted()) {
+        return false;
+    }
+    @autoreleasepool {
+        CFArrayRef list = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (!list) {
+            return false;
+        }
+        pid_t targetPid = 0;
+        NSString *fallbackTitle = nil;
+        CGRect cgRect = CGRectZero;
+        bool hasCgRect = false;
+        NSArray *arr = (NSArray *)list;
+        for (NSDictionary *win in arr) {
+            NSNumber *widNum = [win objectForKey:(NSString *)kCGWindowNumber];
+            if (widNum && [widNum unsignedIntValue] == window_id) {
+                NSNumber *pidNum = [win objectForKey:(NSString *)kCGWindowOwnerPID];
+                if (pidNum) {
+                    targetPid = [pidNum intValue];
+                }
+                fallbackTitle = [[[win objectForKey:(NSString *)kCGWindowName] copy] autorelease];
+                NSDictionary *boundsDict = [win objectForKey:(NSString *)kCGWindowBounds];
+                if (boundsDict &&
+                    CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)boundsDict, &cgRect)) {
+                    hasCgRect = true;
+                }
+                break;
+            }
+        }
+        CFRelease(list);
+
+        if (targetPid <= 0) {
+            return false;
+        }
+
+        typedef AXError (*AXUIElementGetWindowFn)(AXUIElementRef, CGWindowID *);
+        AXUIElementGetWindowFn getWinFn =
+            (AXUIElementGetWindowFn)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
+
+        AXUIElementRef appElem = AXUIElementCreateApplication(targetPid);
+        if (!appElem) {
+            return false;
+        }
+
+        CFTypeRef winListRef = NULL;
+        AXError err = AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute, &winListRef);
+        if (err != kAXErrorSuccess || !winListRef || CFGetTypeID(winListRef) != CFArrayGetTypeID()) {
+            if (winListRef) {
+                CFRelease(winListRef);
+            }
+            CFRelease(appElem);
+            return false;
+        }
+
+        AXUIElementRef targetWin = NULL;
+        AXUIElementRef titleFallbackWin = NULL;
+        AXUIElementRef boundsFallbackWin = NULL;
+        double bestBoundsDelta = 48.01;
+        CFIndex count = CFArrayGetCount((CFArrayRef)winListRef);
+        for (CFIndex i = 0; i < count; i++) {
+            AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex((CFArrayRef)winListRef, i);
+            if (!win) {
+                continue;
+            }
+            if (getWinFn) {
+                CGWindowID cgWid = 0;
+                if (getWinFn(win, &cgWid) == kAXErrorSuccess && cgWid == window_id) {
+                    targetWin = (AXUIElementRef)CFRetain(win);
+                    break;
+                }
+            }
+            if (!titleFallbackWin && fallbackTitle && fallbackTitle.length > 0) {
+                CFTypeRef titleRef = NULL;
+                if (AXUIElementCopyAttributeValue(win, kAXTitleAttribute, &titleRef) == kAXErrorSuccess &&
+                    titleRef && CFGetTypeID(titleRef) == CFStringGetTypeID()) {
+                    if ([(NSString *)titleRef isEqualToString:fallbackTitle]) {
+                        titleFallbackWin = (AXUIElementRef)CFRetain(win);
+                    }
+                }
+                if (titleRef) {
+                    CFRelease(titleRef);
+                }
+            }
+            if (hasCgRect) {
+                CFTypeRef pRef = NULL;
+                CFTypeRef sRef = NULL;
+                CGPoint curPt = CGPointZero;
+                CGSize curSz = CGSizeZero;
+                if (AXUIElementCopyAttributeValue(win, kAXPositionAttribute, &pRef) == kAXErrorSuccess &&
+                    pRef && CFGetTypeID(pRef) == AXValueGetTypeID() &&
+                    AXUIElementCopyAttributeValue(win, kAXSizeAttribute, &sRef) == kAXErrorSuccess &&
+                    sRef && CFGetTypeID(sRef) == AXValueGetTypeID() &&
+                    AXValueGetValue((AXValueRef)pRef, (AXValueType)kAXValueCGPointType, &curPt) &&
+                    AXValueGetValue((AXValueRef)sRef, (AXValueType)kAXValueCGSizeType, &curSz)) {
+                    double delta = fabs(curPt.x - cgRect.origin.x) +
+                                   fabs(curPt.y - cgRect.origin.y) +
+                                   fabs(curSz.width - cgRect.size.width) +
+                                   fabs(curSz.height - cgRect.size.height);
+                    if (delta < bestBoundsDelta) {
+                        bestBoundsDelta = delta;
+                        if (boundsFallbackWin) {
+                            CFRelease(boundsFallbackWin);
+                        }
+                        boundsFallbackWin = (AXUIElementRef)CFRetain(win);
+                    }
+                }
+                if (pRef) {
+                    CFRelease(pRef);
+                }
+                if (sRef) {
+                    CFRelease(sRef);
+                }
+            }
+        }
+
+        if (!targetWin) {
+            if (titleFallbackWin) {
+                targetWin = titleFallbackWin;
+                titleFallbackWin = NULL;
+            } else if (boundsFallbackWin) {
+                targetWin = boundsFallbackWin;
+                boundsFallbackWin = NULL;
+            } else if (count == 1) {
+                AXUIElementRef soleWin = (AXUIElementRef)CFArrayGetValueAtIndex((CFArrayRef)winListRef, 0);
+                if (soleWin) {
+                    targetWin = (AXUIElementRef)CFRetain(soleWin);
+                }
+            }
+        }
+        if (titleFallbackWin) {
+            CFRelease(titleFallbackWin);
+        }
+        if (boundsFallbackWin) {
+            CFRelease(boundsFallbackWin);
+        }
+        CFRelease(winListRef);
+
+        if (!targetWin) {
+            CFRelease(appElem);
+            return false;
+        }
+
+        CFTypeRef minRef = NULL;
+        if (AXUIElementCopyAttributeValue(targetWin, kAXMinimizedAttribute, &minRef) == kAXErrorSuccess &&
+            minRef && CFGetTypeID(minRef) == CFBooleanGetTypeID()) {
+            if (CFBooleanGetValue((CFBooleanRef)minRef)) {
+                AXUIElementSetAttributeValue(targetWin, kAXMinimizedAttribute, kCFBooleanFalse);
+            }
+        }
+        if (minRef) {
+            CFRelease(minRef);
+        }
+
+        CFTypeRef fsRef = NULL;
+        if (AXUIElementCopyAttributeValue(targetWin, CFSTR("AXFullScreen"), &fsRef) == kAXErrorSuccess &&
+            fsRef && CFGetTypeID(fsRef) == CFBooleanGetTypeID()) {
+            if (CFBooleanGetValue((CFBooleanRef)fsRef)) {
+                AXUIElementSetAttributeValue(targetWin, CFSTR("AXFullScreen"), kCFBooleanFalse);
+                usleep(200000);
+            }
+        }
+        if (fsRef) {
+            CFRelease(fsRef);
+        }
+
+        bool restoreEnhancedUI = false;
+        CFTypeRef euiRef = NULL;
+        if (AXUIElementCopyAttributeValue(appElem, CFSTR("AXEnhancedUserInterface"), &euiRef) == kAXErrorSuccess &&
+            euiRef && CFGetTypeID(euiRef) == CFBooleanGetTypeID() &&
+            CFBooleanGetValue((CFBooleanRef)euiRef)) {
+            if (AXUIElementSetAttributeValue(appElem, CFSTR("AXEnhancedUserInterface"), kCFBooleanFalse) == kAXErrorSuccess) {
+                restoreEnhancedUI = true;
+            }
+        }
+        if (euiRef) {
+            CFRelease(euiRef);
+        }
+
+        CGPoint pt = CGPointMake((CGFloat)x, (CGFloat)y);
+        CGSize sz = CGSizeMake((CGFloat)w, (CGFloat)h);
+        AXValueRef posVal = AXValueCreate((AXValueType)kAXValueCGPointType, &pt);
+        AXValueRef sizeVal = AXValueCreate((AXValueType)kAXValueCGSizeType, &sz);
+
+        AXError posErr = kAXErrorFailure;
+        AXError sizeErr = kAXErrorFailure;
+        if (sizeVal) {
+            sizeErr = AXUIElementSetAttributeValue(targetWin, kAXSizeAttribute, sizeVal);
+        }
+        if (posVal) {
+            posErr = AXUIElementSetAttributeValue(targetWin, kAXPositionAttribute, posVal);
+        }
+        if (sizeVal) {
+            sizeErr = AXUIElementSetAttributeValue(targetWin, kAXSizeAttribute, sizeVal);
+        }
+        if (posVal) {
+            posErr = AXUIElementSetAttributeValue(targetWin, kAXPositionAttribute, posVal);
+        }
+
+        if (posVal) {
+            CFRelease(posVal);
+        }
+        if (sizeVal) {
+            CFRelease(sizeVal);
+        }
+
+        if (activate) {
+            AXUIElementPerformAction(targetWin, kAXRaiseAction);
+            NSRunningApplication *app =
+                [NSRunningApplication runningApplicationWithProcessIdentifier:targetPid];
+            if (app) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+            }
+        }
+
+        if (restoreEnhancedUI) {
+            AXUIElementSetAttributeValue(appElem, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+        }
+        CFRelease(targetWin);
+        CFRelease(appElem);
+        return (posErr == kAXErrorSuccess || sizeErr == kAXErrorSuccess);
+    }
+}
+
+extern "C" void MacFreeCString(char *ptr) {
+    if (ptr) {
+        free(ptr);
     }
 }

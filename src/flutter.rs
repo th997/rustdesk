@@ -956,6 +956,10 @@ impl InvokeUiSession for FlutterHandler {
         )
     }
 
+    fn on_mobile_vdisplay_event(&self, data: &str) {
+        self.push_event("mobile_vdisplay", &[("data", data)], &[]);
+    }
+
     fn set_multiple_windows_session(&self, sessions: Vec<WindowsSession>) {
         let mut msg_vec = Vec::new();
         let mut sessions = sessions;

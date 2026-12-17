@@ -41,6 +41,7 @@ import 'package:vector_math/vector_math.dart' show Vector2;
 import '../common.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
+import '../mobile/widgets/mobile_vdisplay_utils.dart';
 import 'input_model.dart';
 import 'platform_model.dart';
 import 'package:flutter_hbb/utils/scale.dart';
@@ -135,6 +136,18 @@ class FfiModel with ChangeNotifier {
   bool isRefreshing = false;
 
   Timer? timerScreenshot;
+
+  final RxBool mobileVDisplayActive = false.obs;
+  final RxBool mobileVDisplayBusy = false.obs;
+  final RxInt mobileVDisplayIndex = (-1).obs;
+  final RxList<MobileRemoteWindow> mobileRemoteWindows =
+      <MobileRemoteWindow>[].obs;
+  final RxnString mobileFocusedWindowId = RxnString();
+  final RxInt mobileWindowPickerTrigger = 0.obs;
+  int? _pendingMobileVDisplaySwitchIndex;
+  bool _suppressNextDisplayPluggedOutMsg = false;
+  bool _autoOpenWindowPickerOnNextList = false;
+  String? _preMobileVDisplayViewStyle;
 
   Rect? get rect => _rect;
   bool get isOriginalResolutionSet =>
@@ -262,6 +275,15 @@ class FfiModel with ChangeNotifier {
     clearPermissions();
     waitForImageTimer?.cancel();
     timerScreenshot?.cancel();
+    mobileVDisplayActive.value = false;
+    mobileVDisplayBusy.value = false;
+    mobileVDisplayIndex.value = -1;
+    mobileRemoteWindows.clear();
+    mobileFocusedWindowId.value = null;
+    _pendingMobileVDisplaySwitchIndex = null;
+    _suppressNextDisplayPluggedOutMsg = false;
+    _autoOpenWindowPickerOnNextList = false;
+    _preMobileVDisplayViewStyle = null;
   }
 
   setConnectionType(
@@ -345,6 +367,8 @@ class FfiModel with ChangeNotifier {
         handleSyncPeerInfo(evt, sessionId, peerId);
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
+      } else if (name == 'mobile_vdisplay') {
+        handleMobileVDisplayEvent(evt, sessionId, peerId);
       } else if (name == 'connection_ready') {
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
@@ -1703,9 +1727,18 @@ class FfiModel with ChangeNotifier {
           updateCurDisplay(sessionId);
         } else {
           if (_pi.displays.isNotEmpty) {
-            // Notify to switch display
-            msgBox(sessionId, 'custom-nook-nocancel-hasclose-info', 'Prompt',
-                'display_is_plugged_out_msg', '', parent.target!.dialogManager);
+            if (_suppressNextDisplayPluggedOutMsg) {
+              _suppressNextDisplayPluggedOutMsg = false;
+            } else {
+              // Notify to switch display
+              msgBox(
+                  sessionId,
+                  'custom-nook-nocancel-hasclose-info',
+                  'Prompt',
+                  'display_is_plugged_out_msg',
+                  '',
+                  parent.target!.dialogManager);
+            }
             final isPeerPrimaryDisplayValid =
                 pi.primaryDisplay == kInvalidDisplayIndex ||
                     pi.primaryDisplay >= pi.displays.length;
@@ -1729,9 +1762,186 @@ class FfiModel with ChangeNotifier {
         }
       }
     }
+    if (_pendingMobileVDisplaySwitchIndex != null &&
+        _pendingMobileVDisplaySwitchIndex! >= 0 &&
+        _pendingMobileVDisplaySwitchIndex! < _pi.displays.length) {
+      final targetIdx = _pendingMobileVDisplaySwitchIndex!;
+      _pendingMobileVDisplaySwitchIndex = null;
+      if (_pi.currentDisplay != targetIdx) {
+        await _switchToMobileVDisplayIndex(targetIdx, sessionId, peerId);
+      } else {
+        await _ensureMobileVDisplayAdaptiveStyle(sessionId);
+        await parent.target?.canvasModel.updateViewStyle();
+      }
+    } else if (mobileVDisplayActive.value &&
+        mobileVDisplayIndex.value >= 0 &&
+        _pi.currentDisplay == mobileVDisplayIndex.value) {
+      await parent.target?.canvasModel.updateViewStyle();
+    }
     parent.target!.canvasModel
         .tryUpdateScrollStyle(Duration(milliseconds: 300), null);
     notifyListeners();
+  }
+
+  void sendMobileVDisplayCmd(Map<String, dynamic> cmd) {
+    bind.sessionPeerOption(
+      sessionId: sessionId,
+      name: '__mobile_vdisplay_cmd__',
+      value: json.encode(cmd),
+    );
+  }
+
+  Future<void> disableMobileVDisplay(
+      SessionID sessionId, String peerId) async {
+    mobileVDisplayBusy.value = true;
+    _pendingMobileVDisplaySwitchIndex = null;
+    _suppressNextDisplayPluggedOutMsg = true;
+    _autoOpenWindowPickerOnNextList = false;
+    if (_pi.displays.isNotEmpty) {
+      final primaryIdx = (_pi.primaryDisplay >= 0 &&
+              _pi.primaryDisplay < _pi.displays.length)
+          ? _pi.primaryDisplay
+          : 0;
+      if (_pi.currentDisplay != primaryIdx) {
+        await _switchToMobileVDisplayIndex(primaryIdx, sessionId, peerId,
+            ensureAdaptive: false);
+      } else if (_preMobileVDisplayViewStyle != null) {
+        final prev = _preMobileVDisplayViewStyle!;
+        _preMobileVDisplayViewStyle = null;
+        await bind.sessionSetViewStyle(sessionId: sessionId, value: prev);
+        await parent.target?.canvasModel.updateViewStyle();
+      }
+    }
+    sendMobileVDisplayCmd({'cmd': 'disable'});
+  }
+
+  Future<void> _ensureMobileVDisplayAdaptiveStyle(SessionID sessionId) async {
+    final curStyle = await bind.sessionGetViewStyle(sessionId: sessionId);
+    if (curStyle != kRemoteViewStyleAdaptive) {
+      if (curStyle != null && curStyle.isNotEmpty) {
+        _preMobileVDisplayViewStyle ??= curStyle;
+      }
+      await bind.sessionSetViewStyle(
+          sessionId: sessionId, value: kRemoteViewStyleAdaptive);
+    }
+  }
+
+  Future<void> _switchToMobileVDisplayIndex(
+    int displayIdx,
+    SessionID sessionId,
+    String peerId, {
+    bool ensureAdaptive = true,
+  }) async {
+    if (ensureAdaptive) {
+      await _ensureMobileVDisplayAdaptiveStyle(sessionId);
+    } else if (_preMobileVDisplayViewStyle != null) {
+      final prev = _preMobileVDisplayViewStyle!;
+      _preMobileVDisplayViewStyle = null;
+      await bind.sessionSetViewStyle(sessionId: sessionId, value: prev);
+    }
+    bind.sessionSwitchDisplay(
+      isDesktop: isDesktop,
+      sessionId: sessionId,
+      value: Int32List.fromList([displayIdx]),
+    );
+    if (_pi.isSupportMultiUiSession) {
+      _pi.currentDisplay = displayIdx;
+      await updateCurDisplay(sessionId);
+      try {
+        CurrentDisplayState.find(peerId).value = displayIdx;
+      } catch (e) {
+        //
+      }
+    }
+    await parent.target?.canvasModel.updateViewStyle();
+  }
+
+  Future<void> handleMobileVDisplayEvent(
+      Map<String, dynamic> evt, SessionID sessionId, String peerId) async {
+    final raw = evt['data'] as String?;
+    if (raw == null || raw.isEmpty) {
+      return;
+    }
+    try {
+      final msg = json.decode(raw) as Map<String, dynamic>;
+      final eventName = msg['event'] as String?;
+      if (eventName == 'vdisplay_state') {
+        mobileVDisplayBusy.value = false;
+        final err = msg['error'] as String?;
+        if (err != null && err.isNotEmpty) {
+          showToast(err);
+        }
+        final wasActive = mobileVDisplayActive.value;
+        final active = msg['active'] == true;
+        final idx = (msg['display_index'] as num?)?.toInt() ?? -1;
+        mobileVDisplayActive.value = active;
+        mobileVDisplayIndex.value = active ? idx : -1;
+        if (active && idx >= 0) {
+          if (idx < _pi.displays.length) {
+            _pendingMobileVDisplaySwitchIndex = null;
+            if (_pi.currentDisplay != idx) {
+              await _switchToMobileVDisplayIndex(idx, sessionId, peerId);
+            } else {
+              await _ensureMobileVDisplayAdaptiveStyle(sessionId);
+              await updateCurDisplay(sessionId);
+              await parent.target?.canvasModel.updateViewStyle();
+            }
+          } else {
+            _pendingMobileVDisplaySwitchIndex = idx;
+          }
+          if (!wasActive) {
+            _autoOpenWindowPickerOnNextList = true;
+          }
+        } else {
+          _pendingMobileVDisplaySwitchIndex = null;
+          _suppressNextDisplayPluggedOutMsg = false;
+          _autoOpenWindowPickerOnNextList = false;
+          mobileFocusedWindowId.value = null;
+          if (_pi.displays.isNotEmpty) {
+            final primaryIdx = (_pi.primaryDisplay >= 0 &&
+                    _pi.primaryDisplay < _pi.displays.length)
+                ? _pi.primaryDisplay
+                : 0;
+            if (_pi.currentDisplay != primaryIdx) {
+              await _switchToMobileVDisplayIndex(primaryIdx, sessionId, peerId,
+                  ensureAdaptive: false);
+            } else if (_preMobileVDisplayViewStyle != null) {
+              final prev = _preMobileVDisplayViewStyle!;
+              _preMobileVDisplayViewStyle = null;
+              await bind.sessionSetViewStyle(
+                  sessionId: sessionId, value: prev);
+              await parent.target?.canvasModel.updateViewStyle();
+            }
+          }
+        }
+        notifyListeners();
+      } else if (eventName == 'window_list') {
+        final rawList = (msg['windows'] as List?) ?? const [];
+        mobileFocusedWindowId.value = msg['focused_window_id'] as String?;
+        mobileRemoteWindows.assignAll(
+          rawList
+              .whereType<Map<String, dynamic>>()
+              .map(MobileRemoteWindow.fromJson),
+        );
+        if (_autoOpenWindowPickerOnNextList) {
+          _autoOpenWindowPickerOnNextList = false;
+          final focusedId = mobileFocusedWindowId.value;
+          if ((focusedId == null || focusedId.isEmpty) &&
+              mobileRemoteWindows.isNotEmpty) {
+            mobileWindowPickerTrigger.value++;
+          }
+        }
+      } else if (eventName == 'error') {
+        mobileVDisplayBusy.value = false;
+        final err = msg['message'] as String?;
+        if (err != null && err.isNotEmpty) {
+          showToast(err);
+        }
+      }
+    } catch (e) {
+      mobileVDisplayBusy.value = false;
+      debugPrint('Failed to handle mobile_vdisplay event: $e');
+    }
   }
 
   handlePlatformAdditions(
@@ -1765,6 +1975,7 @@ class FfiModel with ChangeNotifier {
 
     cachedPeerData.peerInfo['platform_additions'] =
         json.encode(_pi.platformAdditions);
+    notifyListeners();
   }
 
   handleFollowCurrentDisplay(
@@ -1989,18 +2200,38 @@ class ImageModel with ChangeNotifier {
   }
 
   decodeAndUpdate(int display, Uint8List rgba) async {
+    final curDisplay = parent.target?.ffiModel.pi.currentDisplay;
+    if (curDisplay != null &&
+        curDisplay != kAllDisplayValue &&
+        display != curDisplay) {
+      return;
+    }
     final pid = parent.target?.id;
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
+    final w = rect?.width.toInt() ?? 0;
+    final h = rect?.height.toInt() ?? 0;
+    if (isMobile &&
+        parent.target?.ffiModel.mobileVDisplayActive.value == true &&
+        (w <= 0 || h <= 0 || rgba.length != w * h * 4)) {
+      return;
+    }
     final image = await img.decodeImageFromPixels(
       rgba,
-      rect?.width.toInt() ?? 0,
-      rect?.height.toInt() ?? 0,
+      w,
+      h,
       isWeb | isWindows | isLinux
           ? ui.PixelFormat.rgba8888
           : ui.PixelFormat.bgra8888,
     );
-    if (parent.target?.id != pid) {
+    if (parent.target?.id != pid || image == null) {
       image?.dispose();
+      return;
+    }
+    final latestDisplay = parent.target?.ffiModel.pi.currentDisplay;
+    if (latestDisplay != null &&
+        latestDisplay != kAllDisplayValue &&
+        display != latestDisplay) {
+      image.dispose();
       return;
     }
     await update(image);
@@ -2285,6 +2516,7 @@ class CanvasModel with ChangeNotifier {
   Timer? _timerMobileRestoreCanvasOffset;
   Offset? _offsetBeforeMobileSoftKeyboard;
   double? _scaleBeforeMobileSoftKeyboard;
+  Size? _mobileVDisplayViewport;
 
   // `isMobileCanvasChanged` is used to avoid canvas reset when changing the input method
   // after showing the soft keyboard.
@@ -2348,7 +2580,43 @@ class CanvasModel with ChangeNotifier {
   static double get bottomToEdge =>
       isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.bottom : 0;
 
-  Size getSize() {
+  Future<void> setMobileVDisplayViewport(Size? viewport,
+      {bool refresh = true}) async {
+    final next = (viewport != null &&
+            viewport.width.isFinite &&
+            viewport.height.isFinite &&
+            viewport.width > 0 &&
+            viewport.height > 0)
+        ? viewport
+        : null;
+    final same = (_mobileVDisplayViewport == null && next == null) ||
+        (_mobileVDisplayViewport != null &&
+            next != null &&
+            (_mobileVDisplayViewport!.width - next.width).abs() < 1.0 &&
+            (_mobileVDisplayViewport!.height - next.height).abs() < 1.0);
+    if (same) {
+      return;
+    }
+    _mobileVDisplayViewport = next;
+    if (refresh && parent.target?.ffiModel.mobileVDisplayActive.value == true) {
+      await updateViewStyle();
+    }
+  }
+
+  Size getSize({bool includeSoftKeyboardInset = true}) {
+    if (isMobile &&
+        parent.target?.ffiModel.mobileVDisplayActive.value == true &&
+        _mobileVDisplayViewport != null) {
+      final mediaData = MediaQueryData.fromView(ui.window);
+      return computeMobileVDisplayCanvasSize(
+        bodyViewport: _mobileVDisplayViewport!,
+        windowSize: mediaData.size,
+        topPadding: mediaData.padding.top,
+        viewInsetBottom: mediaData.viewInsets.bottom,
+        keyHelpToolsAdjustY: getAdjustY(),
+        includeSoftKeyboardInset: includeSoftKeyboardInset,
+      );
+    }
     final mediaData = MediaQueryData.fromView(ui.window);
     final size = mediaData.size;
     // If minimized, w or h may be negative here.
@@ -2392,7 +2660,8 @@ class CanvasModel with ChangeNotifier {
     return max(bottom - MediaQueryData.fromView(ui.window).padding.top, 0);
   }
 
-  updateSize() => _size = getSize();
+  updateSize({bool includeSoftKeyboardInset = true}) =>
+      _size = getSize(includeSoftKeyboardInset: includeSoftKeyboardInset);
 
   updateViewStyle({refreshMousePos = true, notify = true}) async {
     final style = await bind.sessionGetViewStyle(sessionId: sessionId);
@@ -2400,7 +2669,10 @@ class CanvasModel with ChangeNotifier {
       return;
     }
 
-    updateSize();
+    final useStableVDisplaySize = isMobile &&
+        parent.target?.ffiModel.mobileVDisplayActive.value == true &&
+        _mobileVDisplayViewport != null;
+    updateSize(includeSoftKeyboardInset: !useStableVDisplaySize);
     final displayWidth = getDisplayWidth();
     final displayHeight = getDisplayHeight();
     final viewStyle = ViewStyle(
@@ -2419,6 +2691,9 @@ class CanvasModel with ChangeNotifier {
     if (_lastViewStyle == viewStyle &&
         _devicePixelRatio == ui.window.devicePixelRatio &&
         style != kRemoteViewStyleCustom) {
+      if (useStableVDisplaySize) {
+        updateSize();
+      }
       return;
     }
     if (_lastViewStyle.style != viewStyle.style) {
@@ -2445,6 +2720,9 @@ class CanvasModel with ChangeNotifier {
       } else if (_scale != 0 && style == kRemoteViewStyleCustom) {
         _scale /= _devicePixelRatio;
       }
+    }
+    if (useStableVDisplaySize) {
+      updateSize();
     }
     _resetCanvasOffset(displayWidth, displayHeight);
     final overflow = _x < 0 || y < 0;
@@ -2789,6 +3067,7 @@ class CanvasModel with ChangeNotifier {
     _timerMobileRestoreCanvasOffset?.cancel();
     _offsetBeforeMobileSoftKeyboard = null;
     _scaleBeforeMobileSoftKeyboard = null;
+    _mobileVDisplayViewport = null;
   }
 
   updateScrollPercent() {
@@ -4524,6 +4803,32 @@ class Features {
 
 const kInvalidDisplayIndex = -1;
 
+class MobileRemoteWindow {
+  final String id;
+  final String app;
+  final String title;
+  final bool onVDisplay;
+  final bool focused;
+
+  MobileRemoteWindow({
+    required this.id,
+    required this.app,
+    required this.title,
+    required this.onVDisplay,
+    required this.focused,
+  });
+
+  factory MobileRemoteWindow.fromJson(Map<String, dynamic> json) {
+    return MobileRemoteWindow(
+      id: (json['id'] ?? '').toString(),
+      app: (json['app'] ?? '').toString(),
+      title: (json['title'] ?? '').toString(),
+      onVDisplay: json['on_vdisplay'] == true,
+      focused: json['focused'] == true,
+    );
+  }
+}
+
 class PeerInfo with ChangeNotifier {
   String version = '';
   String username = '';
@@ -4542,6 +4847,8 @@ class PeerInfo with ChangeNotifier {
   RxBool isSet = false.obs;
 
   bool get isWayland => platformAdditions[kPlatformAdditionsIsWayland] == true;
+  bool get supportMobileVDisplay =>
+      platformAdditions['support_mobile_vdisplay'] == true;
   bool get isInstalled =>
       platform != kPeerPlatformWindows ||
       platformAdditions[kPlatformAdditionsIsInstalled] == true;

@@ -21,6 +21,12 @@ pub mod delegate;
 pub mod linux;
 
 #[cfg(target_os = "linux")]
+pub mod linux_virtual_display;
+
+#[cfg(target_os = "macos")]
+pub mod macos_virtual_display;
+
+#[cfg(target_os = "linux")]
 pub mod gtk_sudo;
 
 #[cfg(target_os = "android")]
