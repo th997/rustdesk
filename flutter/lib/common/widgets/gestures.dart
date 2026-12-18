@@ -344,6 +344,8 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
     if (onHoldDragStart != null) {
       onHoldDragStart!(DragStartDetails(
         kind: _lastPointerDownEvent?.kind,
+        localPosition: _lastPointerDownEvent?.localPosition ?? Offset.zero,
+        globalPosition: _lastPointerDownEvent?.position ?? Offset.zero,
       ));
     }
   }

@@ -14,7 +14,12 @@ Future<ui.Image?> decodeImageFromPixels(
   int? targetWidth,
   int? targetHeight,
   bool allowUpscaling = true,
+  Duration? timeout,
+  VoidCallback? onPixelsCopied,
 }) async {
+  if (width <= 0 || height <= 0) {
+    return null;
+  }
   if (targetWidth != null) {
     assert(allowUpscaling || targetWidth <= width);
     if (!(allowUpscaling || targetWidth <= width)) {
@@ -36,6 +41,7 @@ Future<ui.Image?> decodeImageFromPixels(
   } catch (e) {
     return null;
   }
+  onPixelsCopied?.call();
 
   final ui.ImageDescriptor descriptor;
   try {
@@ -62,10 +68,11 @@ Future<ui.Image?> decodeImageFromPixels(
 
   final ui.Codec codec;
   try {
-    codec = await descriptor.instantiateCodec(
+    final codecFuture = descriptor.instantiateCodec(
       targetWidth: targetWidth,
       targetHeight: targetHeight,
     );
+    codec = timeout != null ? await codecFuture.timeout(timeout) : await codecFuture;
   } catch (e) {
     print("instantiateCodec failed: $e");
     buffer.dispose();
@@ -75,7 +82,8 @@ Future<ui.Image?> decodeImageFromPixels(
 
   final ui.FrameInfo frameInfo;
   try {
-    frameInfo = await codec.getNextFrame();
+    final frameFuture = codec.getNextFrame();
+    frameInfo = timeout != null ? await frameFuture.timeout(timeout) : await frameFuture;
   } catch (e) {
     print("getNextFrame failed: $e");
     codec.dispose();

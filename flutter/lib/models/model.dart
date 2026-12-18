@@ -41,6 +41,7 @@ import 'package:vector_math/vector_math.dart' show Vector2;
 import '../common.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
+import '../mobile/widgets/mobile_resume_recovery_utils.dart';
 import '../mobile/widgets/mobile_vdisplay_utils.dart';
 import 'input_model.dart';
 import 'platform_model.dart';
@@ -132,6 +133,8 @@ class FfiModel with ChangeNotifier {
 
   RxBool waitForImageDialogShow = true.obs;
   Timer? waitForImageTimer;
+  Timer? _waitForImageRefreshTimer;
+  int _imageEpoch = 0;
   RxBool waitForFirstImage = true.obs;
   bool isRefreshing = false;
 
@@ -274,6 +277,8 @@ class FfiModel with ChangeNotifier {
     resetRestartReconnectState();
     clearPermissions();
     waitForImageTimer?.cancel();
+    waitForImageTimer = null;
+    cancelWaitingForImageRecovery();
     timerScreenshot?.cancel();
     mobileVDisplayActive.value = false;
     mobileVDisplayBusy.value = false;
@@ -1140,11 +1145,36 @@ class FfiModel with ChangeNotifier {
     _pendingRestoreTimer = null;
   }
 
+  void markImageReceived() {
+    _imageEpoch++;
+  }
+
+  void cancelWaitingForImageRecovery() {
+    _waitForImageRefreshTimer?.cancel();
+    _waitForImageRefreshTimer = null;
+  }
+
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
       bool forceRelay) {
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
+    waitForImageTimer?.cancel();
+    waitForImageTimer = null;
+    cancelWaitingForImageRecovery();
+    waitForImageDialogShow.value = false;
+    waitForFirstImage.value = true;
+    isRefreshing = false;
+    if (isMobile) {
+      mobileVDisplayActive.value = false;
+      mobileVDisplayBusy.value = false;
+      mobileVDisplayIndex.value = -1;
+      _pendingMobileVDisplaySwitchIndex = null;
+      parent.target?.imageModel.releaseStuckRgbaIfIdle(
+        currentDisplay: _pi.currentDisplay,
+        displayCount: _pi.displays.length,
+      );
+    }
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
     dialogManager.dismissAll();
@@ -1216,6 +1246,8 @@ class FfiModel with ChangeNotifier {
     if (waitForFirstImage.isFalse) return;
     // A second show under the same tag would orphan the first overlay: no dismiss can reach it.
     clearWaitingForImage(dialogManager, sessionId);
+    waitForImageTimer?.cancel();
+    cancelWaitingForImageRecovery();
     dialogManager.show(
       (setState, close, context) => CustomAlertDialog(
           title: null,
@@ -1232,6 +1264,32 @@ class FfiModel with ChangeNotifier {
         bind.sessionInputOsPassword(sessionId: sessionId, value: '');
       }
     });
+    if (isMobile) {
+      parent.target?.imageModel.releaseStuckRgbaIfIdle(
+        currentDisplay: _pi.currentDisplay,
+        displayCount: _pi.displays.length,
+      );
+      _waitForImageRefreshTimer =
+          Timer.periodic(const Duration(seconds: 2), (timer) {
+        if (timer.tick > 5 ||
+            waitForFirstImage.isFalse ||
+            parent.target?.closed == true) {
+          timer.cancel();
+          if (identical(_waitForImageRefreshTimer, timer)) {
+            _waitForImageRefreshTimer = null;
+          }
+          return;
+        }
+        if (parent.target?.imageModel.isAppInBackground == true) {
+          return;
+        }
+        parent.target?.imageModel.releaseStuckRgbaIfIdle(
+          currentDisplay: _pi.currentDisplay,
+          displayCount: _pi.displays.length,
+        );
+        sessionRefreshVideo(sessionId, _pi);
+      });
+    }
     bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
   }
 
@@ -1368,6 +1426,7 @@ class FfiModel with ChangeNotifier {
 
   /// Handle the peer info event based on [evt].
   handlePeerInfo(Map<String, dynamic> evt, String peerId, bool isCache) async {
+    final startImageEpoch = _imageEpoch;
     parent.target?.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
 
     _queryAuditGuid(peerId);
@@ -1483,7 +1542,10 @@ class FfiModel with ChangeNotifier {
         _reconnects = 1;
         _offlineReconnectStartTime = null;
         resetRestartReconnectState();
-        waitForFirstImage.value = true;
+        if (shouldSetWaitingForFirstImage(
+            startImageEpoch: startImageEpoch, currentImageEpoch: _imageEpoch)) {
+          waitForFirstImage.value = true;
+        }
         isRefreshing = false;
       }
       Map<String, dynamic> features = json.decode(evt['features']);
@@ -2148,6 +2210,10 @@ class ImageModel with ChangeNotifier {
   late final SessionID sessionId;
 
   bool _useTextureRender = false;
+  bool _appInBackground = false;
+  int _nativeCopyDepth = 0;
+  int _rgbaGen = 0;
+  int? _lastRgbaDisplay;
 
   WeakReference<FFI> parent;
 
@@ -2158,6 +2224,33 @@ class ImageModel with ChangeNotifier {
   }
 
   get useTextureRender => _useTextureRender;
+
+  bool get isAppInBackground =>
+      isMobile &&
+      (_appInBackground ||
+          isMobileBackgroundLifecycleState(
+              WidgetsBinding.instance.lifecycleState));
+
+  void setAppInBackground(bool value) {
+    _appInBackground = value;
+  }
+
+  void releaseStuckRgbaIfIdle({
+    required int currentDisplay,
+    required int displayCount,
+  }) {
+    if (!isMobile || _nativeCopyDepth > 0) {
+      return;
+    }
+    _rgbaGen++;
+    for (final d in collectMobileRgbaDisplaysToRelease(
+      currentDisplay: currentDisplay,
+      displayCount: displayCount,
+      lastRgbaDisplay: _lastRgbaDisplay,
+    )) {
+      platformFFI.nextRgba(sessionId, d);
+    }
+  }
 
   addCallbackOnFirstImage(Function(String) cb) => callbacksOnFirstImage.add(cb);
 
@@ -2184,13 +2277,23 @@ class ImageModel with ChangeNotifier {
     _webDecodingRgba = false;
   }
 
-  onRgba(int display, Uint8List rgba) async {
+  Future<bool> onRgba(int display, Uint8List rgba) async {
+    _lastRgbaDisplay = display;
+    if (isAppInBackground) {
+      platformFFI.nextRgba(sessionId, display);
+      return false;
+    }
+    final gen = _rgbaGen;
     try {
-      await decodeAndUpdate(display, rgba);
+      return await decodeAndUpdate(display, rgba);
     } catch (e) {
       debugPrint('onRgba error: $e');
+      return false;
+    } finally {
+      if (gen == _rgbaGen) {
+        platformFFI.nextRgba(sessionId, display);
+      }
     }
-    platformFFI.nextRgba(sessionId, display);
   }
 
   // web only: image already created from a decoded WebCodecs frame
@@ -2199,42 +2302,57 @@ class ImageModel with ChangeNotifier {
     await update(image, isCurrentSession: isCurrentSession);
   }
 
-  decodeAndUpdate(int display, Uint8List rgba) async {
+  Future<bool> decodeAndUpdate(int display, Uint8List rgba) async {
     final curDisplay = parent.target?.ffiModel.pi.currentDisplay;
     if (curDisplay != null &&
         curDisplay != kAllDisplayValue &&
         display != curDisplay) {
-      return;
+      return false;
     }
     final pid = parent.target?.id;
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
     final w = rect?.width.toInt() ?? 0;
     final h = rect?.height.toInt() ?? 0;
-    if (isMobile &&
-        parent.target?.ffiModel.mobileVDisplayActive.value == true &&
-        (w <= 0 || h <= 0 || rgba.length != w * h * 4)) {
-      return;
+    if (isMobile && (w <= 0 || h <= 0 || rgba.length != w * h * 4)) {
+      return false;
     }
-    final image = await img.decodeImageFromPixels(
-      rgba,
-      w,
-      h,
-      isWeb | isWindows | isLinux
-          ? ui.PixelFormat.rgba8888
-          : ui.PixelFormat.bgra8888,
-    );
+    var nativeCopyActive = true;
+    _nativeCopyDepth++;
+    void finishNativeCopy() {
+      if (nativeCopyActive) {
+        nativeCopyActive = false;
+        _nativeCopyDepth--;
+      }
+    }
+
+    final ui.Image? image;
+    try {
+      image = await img.decodeImageFromPixels(
+        rgba,
+        w,
+        h,
+        isWeb | isWindows | isLinux
+            ? ui.PixelFormat.rgba8888
+            : ui.PixelFormat.bgra8888,
+        timeout: isMobile ? const Duration(seconds: 3) : null,
+        onPixelsCopied: finishNativeCopy,
+      );
+    } finally {
+      finishNativeCopy();
+    }
     if (parent.target?.id != pid || image == null) {
       image?.dispose();
-      return;
+      return false;
     }
     final latestDisplay = parent.target?.ffiModel.pi.currentDisplay;
     if (latestDisplay != null &&
         latestDisplay != kAllDisplayValue &&
         display != latestDisplay) {
       image.dispose();
-      return;
+      return false;
     }
     await update(image);
+    return true;
   }
 
   Future<void> update(ui.Image? image,
@@ -4397,6 +4515,7 @@ class FFI {
     ffiModel.waitForImageDialogShow.value = true;
     ffiModel.waitForImageTimer?.cancel();
     ffiModel.waitForImageTimer = null;
+    ffiModel.cancelWaitingForImageRecovery();
   }
 
   /// Start with the given [id]. Only transfer file if [isFileTransfer], only view camera if [isViewCamera], only port forward if [isPortForward].
@@ -4578,6 +4697,10 @@ class FFI {
           }
         } else if (message is EventToUI_Rgba) {
           final display = message.field0;
+          if (isMobile && imageModel.isAppInBackground) {
+            platformFFI.nextRgba(sessionId, display);
+            return;
+          }
           // Fetch the image buffer from rust codes.
           final sz = platformFFI.getRgbaSize(sessionId, display);
           if (sz == 0) {
@@ -4586,8 +4709,15 @@ class FFI {
           }
           final rgba = platformFFI.getRgba(sessionId, display, sz);
           if (rgba != null) {
-            onEvent2UIRgba();
-            await imageModel.onRgba(display, rgba);
+            if (isMobile) {
+              final decoded = await imageModel.onRgba(display, rgba);
+              if (decoded) {
+                onEvent2UIRgba();
+              }
+            } else {
+              onEvent2UIRgba();
+              await imageModel.onRgba(display, rgba);
+            }
           } else {
             platformFFI.nextRgba(sessionId, display);
           }
@@ -4613,6 +4743,8 @@ class FFI {
   }
 
   Future<void> onEvent2UIRgba() async {
+    ffiModel.markImageReceived();
+    ffiModel.cancelWaitingForImageRecovery();
     if (ffiModel.waitForImageDialogShow.isTrue) {
       ffiModel.waitForImageDialogShow.value = false;
       ffiModel.waitForImageTimer?.cancel();
@@ -4668,6 +4800,7 @@ class FFI {
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
     closed = true;
+    ffiModel.cancelWaitingForImageRecovery();
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }

@@ -1867,6 +1867,18 @@ fn process_chr(en: &mut Enigo, chr: u32, down: bool, _hotkey: bool) {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if crate::platform::linux::is_x11() && !_hotkey && !is_hotkey_modifier_pressed(en) {
+        if let Ok(c) = char::try_from(chr) {
+            if should_use_x11_clipboard_for_char(c) {
+                if down {
+                    input_text_via_clipboard_x11(en, &c.to_string());
+                }
+                return;
+            }
+        }
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if !_hotkey {
         if down {
@@ -1911,6 +1923,16 @@ fn process_unicode(en: &mut Enigo, chr: u32) {
         return;
     }
 
+    #[cfg(target_os = "linux")]
+    if crate::platform::linux::is_x11() && !is_hotkey_modifier_pressed(en) {
+        if let Ok(c) = char::try_from(chr) {
+            if should_use_x11_clipboard_for_char(c) {
+                input_text_via_clipboard_x11(en, &c.to_string());
+                return;
+            }
+        }
+    }
+
     if let Ok(chr) = char::try_from(chr) {
         en.key_sequence(&chr.to_string());
     }
@@ -1927,6 +1949,16 @@ fn process_seq(en: &mut Enigo, sequence: &str) {
         } else {
             input_text_via_clipboard_server(en, sequence);
         }
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    if crate::platform::linux::is_x11()
+        && !is_hotkey_modifier_pressed(en)
+        && should_use_x11_clipboard_for_seq(sequence)
+    {
+        release_shift_for_char_input(en);
+        input_text_via_clipboard_x11(en, sequence);
         return;
     }
 
@@ -2103,6 +2135,51 @@ fn input_text_via_clipboard_server(en: &mut Enigo, text: &str) {
     // Brief delay to allow the target application to process the paste event.
     // Empirical value — no reliable synchronization mechanism exists on Wayland.
     std::thread::sleep(std::time::Duration::from_millis(20));
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
+fn should_use_x11_clipboard_for_char(c: char) -> bool {
+    !c.is_ascii()
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
+fn should_use_x11_clipboard_for_seq(seq: &str) -> bool {
+    !seq.is_empty() && !seq.is_ascii()
+}
+
+#[cfg(target_os = "linux")]
+const X11_CLIPBOARD_PRE_PASTE_DELAY_MS: u64 = 15;
+#[cfg(target_os = "linux")]
+const X11_CLIPBOARD_POST_PASTE_DELAY_MS: u64 = 35;
+
+/// Input non-ASCII text on Linux X11 via clipboard + Shift+Insert, avoiding
+/// libxdo keycode remapping races with IMEs (e.g. fcitx5) and Electron/GTK apps.
+#[cfg(target_os = "linux")]
+fn input_text_via_clipboard_x11(en: &mut Enigo, text: &str) {
+    if text.is_empty() || !set_clipboard_content(text) {
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(
+        X11_CLIPBOARD_PRE_PASTE_DELAY_MS,
+    ));
+    if en.key_down(Key::Shift).is_err() {
+        log::error!("input_text_via_clipboard_x11: failed to press Shift, skipping paste");
+        return;
+    }
+    if en.key_down(Key::Insert).is_err() {
+        log::error!("input_text_via_clipboard_x11: failed to press Insert, releasing Shift");
+        en.key_up(Key::Shift);
+        return;
+    }
+    en.key_up(Key::Insert);
+    en.key_up(Key::Shift);
+    std::thread::sleep(std::time::Duration::from_millis(
+        X11_CLIPBOARD_POST_PASTE_DELAY_MS,
+    ));
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2331,6 +2408,14 @@ fn translate_keyboard_mode(evt: &KeyEvent) {
                             simulate_(&EventType::KeyRelease(RdevKey::ShiftRight));
                         }
                     }
+                }
+                #[cfg(target_os = "linux")]
+                if crate::platform::linux::is_x11()
+                    && !is_hotkey_modifier_pressed(&mut en)
+                    && should_use_x11_clipboard_for_seq(seq)
+                {
+                    input_text_via_clipboard_x11(&mut en, seq);
+                    return;
                 }
                 for chr in seq.chars() {
                     // char in rust is 4 bytes.
@@ -2828,5 +2913,30 @@ mod peer_abs_sample_tests {
         assert!(s.age_ms < 1_000);
         note_pointer_moved_without_absolute_sample();
         assert_eq!(last_peer_abs_sample(), None);
+    }
+}
+
+#[cfg(test)]
+mod x11_clipboard_input_tests {
+    use super::*;
+
+    #[test]
+    fn pure_ascii_keeps_existing_x11_path() {
+        assert!(!should_use_x11_clipboard_for_char('a'));
+        assert!(!should_use_x11_clipboard_for_char('\n'));
+        assert!(!should_use_x11_clipboard_for_seq(""));
+        assert!(!should_use_x11_clipboard_for_seq("hello world\n"));
+        assert!(!should_use_x11_clipboard_for_seq("P@ssw0rd!\t"));
+    }
+
+    #[test]
+    fn non_ascii_routes_to_x11_clipboard() {
+        assert!(should_use_x11_clipboard_for_char('我'));
+        assert!(should_use_x11_clipboard_for_char('，'));
+        assert!(should_use_x11_clipboard_for_seq("我"));
+        assert!(should_use_x11_clipboard_for_seq("你好世界"));
+        assert!(should_use_x11_clipboard_for_seq("hello世界"));
+        assert!(should_use_x11_clipboard_for_seq("中文，。"));
+        assert!(should_use_x11_clipboard_for_seq("😀"));
     }
 }

@@ -25,7 +25,9 @@ import '../../models/shortcut_model.dart';
 import '../../utils/image.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
+import '../widgets/mobile_resume_recovery_utils.dart';
 import '../widgets/mobile_vdisplay_utils.dart';
+import '../widgets/soft_keyboard_input_utils.dart';
 
 final initText = '1' * 1024;
 
@@ -92,12 +94,17 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Timer? _timer;
   bool _showBar = !isWebDesktop;
   bool _showGestureHelp = false;
-  String _value = '';
+  final SoftKeyboardInputTracker _softKeyboardTracker =
+      SoftKeyboardInputTracker(initText);
+  bool _suppressSoftKeyboardListener = false;
+  Future<void> _softKeyboardSendQueue = Future<void>.value();
   Orientation? _currentOrientation;
   final _uniqueKey = UniqueKey();
   Timer? _iosKeyboardWorkaroundTimer;
   Timer? _mobileVDisplayResizeTimer;
   Timer? _orientationUpdateTimer;
+  Timer? _resumeRefreshTimer;
+  bool _wasInBackground = false;
   MobileVDisplaySize? _lastSentVDisplaySize;
   Size? _lastVDisplayWindowSize;
   Size? _mobileBodyViewport;
@@ -148,8 +155,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
     gFFI.inputModel.listenToMouse(true);
     gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+    gFFI.imageModel.setAppInBackground(
+        isMobileBackgroundLifecycleState(WidgetsBinding.instance.lifecycleState));
     keyboardSubscription =
         keyboardVisibilityController.onChange.listen(onSoftKeyboardChanged);
+    _textController.addListener(_handleSoftKeyboardControllerChanged);
     gFFI.chatModel
         .changeCurrentKey(MessageKey(widget.id, ChatModel.clientModeID));
     _blockableOverlayState.applyFfi(gFFI);
@@ -209,6 +219,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Future<void> dispose() async {
+    _textController.removeListener(_handleSoftKeyboardControllerChanged);
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
@@ -237,6 +248,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _iosKeyboardWorkaroundTimer?.cancel();
     _mobileVDisplayResizeTimer?.cancel();
     _orientationUpdateTimer?.cancel();
+    _resumeRefreshTimer?.cancel();
+    gFFI.imageModel.setAppInBackground(false);
     gFFI.dialogManager.dismissAll();
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
         overlays: SystemUiOverlay.values);
@@ -249,10 +262,42 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     gFFI.chatModel.onVoiceCallClosed("End connection");
   }
 
+  void _recoverVideoAfterResume() {
+    if (!mounted || gFFI.closed) {
+      return;
+    }
+    gFFI.imageModel.releaseStuckRgbaIfIdle(
+      currentDisplay: gFFI.ffiModel.pi.currentDisplay,
+      displayCount: gFFI.ffiModel.pi.displays.length,
+    );
+    if (gFFI.ffiModel.pi.isSet.isTrue) {
+      sessionRefreshVideo(sessionId, gFFI.ffiModel.pi);
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    if (isMobileBackgroundLifecycleState(state)) {
+      _wasInBackground = true;
+      _resumeRefreshTimer?.cancel();
+      _resumeRefreshTimer = null;
+      gFFI.imageModel.setAppInBackground(true);
+    } else if (state == AppLifecycleState.resumed) {
+      gFFI.imageModel.setAppInBackground(false);
       trySyncClipboard();
+      if (_wasInBackground || gFFI.ffiModel.waitForFirstImage.isTrue) {
+        _wasInBackground = false;
+        _recoverVideoAfterResume();
+        _resumeRefreshTimer?.cancel();
+        _resumeRefreshTimer = Timer(const Duration(milliseconds: 1200), () {
+          if (!mounted ||
+              gFFI.closed ||
+              gFFI.ffiModel.waitForFirstImage.isFalse) {
+            return;
+          }
+          _recoverVideoAfterResume();
+        });
+      }
     }
   }
 
@@ -346,111 +391,99 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     setState(() {});
   }
 
-  void _handleIOSSoftKeyboardInput(String newValue) {
-    var oldValue = _value;
-    _value = newValue;
-    var i = newValue.length - 1;
-    for (; i >= 0 && newValue[i] != '1'; --i) {}
-    var j = oldValue.length - 1;
-    for (; j >= 0 && oldValue[j] != '1'; --j) {}
-    if (i < j) j = i;
-    var subNewValue = newValue.substring(j + 1);
-    var subOldValue = oldValue.substring(j + 1);
-
-    // get common prefix of subNewValue and subOldValue
-    var common = 0;
-    for (;
-        common < subOldValue.length &&
-            common < subNewValue.length &&
-            subNewValue[common] == subOldValue[common];
-        ++common) {}
-
-    // get newStr from subNewValue
-    var newStr = "";
-    if (subNewValue.length > common) {
-      newStr = subNewValue.substring(common);
-    }
-
-    // Set the value to the old value and early return if is still composing. (1 && 2)
-    // 1. The composing range is valid
-    // 2. The new string is shorter than the composing range.
-    if (_textController.value.isComposingRangeValid) {
-      final composingLength = _textController.value.composing.end -
-          _textController.value.composing.start;
-      if (composingLength > newStr.length) {
-        _value = oldValue;
-        return;
-      }
-    }
-
-    // Delete the different part in the old value.
-    for (i = 0; i < subOldValue.length - common; ++i) {
-      inputModel.inputKey('VK_BACK');
-    }
-
-    // Input the new string.
-    if (newStr.length > 1) {
-      bind.sessionInputString(sessionId: sessionId, value: newStr);
-    } else {
-      inputChar(newStr);
-    }
-  }
-
-  void _handleNonIOSSoftKeyboardInput(String newValue) {
-    var oldValue = _value;
-    _value = newValue;
-    if (oldValue.isNotEmpty &&
-        newValue.isNotEmpty &&
-        oldValue[0] == '1' &&
-        newValue[0] != '1') {
-      // clipboard
-      oldValue = '';
-    }
-    // This length-only diff assumes the IME appends at the end. If an IME
-    // leaves the caret inside paired punctuation, later insertions can replay
-    // the closing symbol: "()" -> "(a)" sends ")" instead of "a". This is a
-    // client text-diff issue, independent of the host keyboard layout.
-    if (newValue.length == oldValue.length) {
-      // ?
-    } else if (newValue.length < oldValue.length) {
-      final char = 'VK_BACK';
-      inputModel.inputKey(char);
-    } else {
-      final content = newValue.substring(oldValue.length);
-      if (content.length > 1) {
-        if (oldValue != '' &&
-            content.length == 2 &&
-            (content == '""' ||
-                content == '()' ||
-                content == '[]' ||
-                content == '<>' ||
-                content == "{}" ||
-                content == '”“' ||
-                content == '《》' ||
-                content == '（）' ||
-                content == '【】')) {
-          // can not only input content[0], because when input ], [ are also auo insert, which cause ] never be input
-          bind.sessionInputString(sessionId: sessionId, value: content);
-          _openKeyboardUnlocked();
-          return;
-        }
-        bind.sessionInputString(sessionId: sessionId, value: content);
-      } else {
-        inputChar(content);
-      }
-    }
-  }
-
-  // handle mobile virtual keyboard
-  void handleSoftKeyboardInput(String newValue) {
-    if (!inputModel.keyboardInputAllowed) {
+  void _handleSoftKeyboardControllerChanged() {
+    if (_suppressSoftKeyboardListener ||
+        !_showEdit ||
+        !inputModel.keyboardInputAllowed) {
       return;
     }
-    if (isIOS) {
-      _handleIOSSoftKeyboardInput(newValue);
-    } else {
-      _handleNonIOSSoftKeyboardInput(newValue);
+    final delta = _softKeyboardTracker.update(
+      _textController.value,
+      hasHotkeyModifier:
+          inputModel.ctrl || inputModel.alt || inputModel.command,
+    );
+    if (delta.isEmpty) {
+      return;
     }
+    final actions = buildSoftKeyboardActions(delta);
+    final alt = inputModel.alt;
+    final ctrl = inputModel.ctrl;
+    final shift = inputModel.shift;
+    final command = inputModel.command;
+    _softKeyboardSendQueue = _softKeyboardSendQueue.then((_) async {
+      for (final action in actions) {
+        await _dispatchSoftKeyboardAction(
+          action,
+          alt: alt,
+          ctrl: ctrl,
+          shift: shift,
+          command: command,
+        );
+      }
+    }).catchError((_) {});
+  }
+
+  Future<void> _dispatchSoftKeyboardAction(
+    SoftKeyboardAction action, {
+    required bool alt,
+    required bool ctrl,
+    required bool shift,
+    required bool command,
+  }) async {
+    if (!mounted ||
+        !inputModel.keyboardInputAllowed ||
+        !inputModel.keyboardPerm ||
+        inputModel.isViewCamera) {
+      return;
+    }
+    switch (action.type) {
+      case SoftKeyboardActionType.backspace:
+        await _sendSoftKeyboardKey(
+          'VK_BACK',
+          alt: alt,
+          ctrl: ctrl,
+          shift: shift,
+          command: command,
+        );
+        break;
+      case SoftKeyboardActionType.keyChar:
+        var key = action.value;
+        if (key == '\n') {
+          key = 'VK_RETURN';
+        } else if (key == ' ') {
+          key = 'VK_SPACE';
+        }
+        await _sendSoftKeyboardKey(
+          key,
+          alt: alt,
+          ctrl: ctrl,
+          shift: shift,
+          command: command,
+        );
+        break;
+      case SoftKeyboardActionType.textString:
+        await bind.sessionInputString(sessionId: sessionId, value: action.value);
+        break;
+    }
+  }
+
+  Future<void> _sendSoftKeyboardKey(
+    String name, {
+    required bool alt,
+    required bool ctrl,
+    required bool shift,
+    required bool command,
+  }) {
+    return bind.sessionInputKey(
+      sessionId: sessionId,
+      name: name,
+      down: false,
+      press: true,
+      alt: alt,
+      ctrl: ctrl,
+      shift: shift,
+      command: command,
+    );
   }
 
   void inputChar(String char) {
@@ -490,9 +523,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void _openKeyboardUnlocked() {
     inputModel.keyboardInputAllowed = true;
     gFFI.invokeMethod("enable_soft_keyboard", true);
-    // destroy first, so that our _value trick can work
-    _value = initText;
-    _textController.text = _value;
+    // Reset seed buffer without triggering the controller listener so composing
+    // and common-prefix diffs start from a clean initText baseline.
+    _suppressSoftKeyboardListener = true;
+    _softKeyboardTracker.reset(initText);
+    _textController.value = TextEditingValue(
+      text: initText,
+      selection: TextSelection.collapsed(offset: initText.length),
+    );
+    _suppressSoftKeyboardListener = false;
     setState(() => _showEdit = false);
     _timer?.cancel();
     _timer = Timer(kMobileDelaySoftKeyboard, () {
@@ -547,11 +586,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   ),
                   backgroundColor: MyTheme.accent,
                   onPressed: () {
+                    if (keyboardIsVisible) {
+                      // Unfocus before hiding _showEdit so any synchronous IME commit is still captured.
+                      _mobileFocusNode.unfocus();
+                    }
                     setState(() {
                       if (keyboardIsVisible) {
                         _showEdit = false;
                         gFFI.invokeMethod("enable_soft_keyboard", false);
-                        _mobileFocusNode.unfocus();
                         _physicalFocusNode.requestFocus();
                       } else if (_showGestureHelp) {
                         _showGestureHelp = false;
@@ -1107,15 +1149,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       controller: _textController,
                       // trick way to make backspace work always
                       keyboardType: TextInputType.multiline,
-                      // `onChanged` may be called depending on the input method if this widget is wrapped in
-                      // `Focus(onKeyEvent: ..., child: ...)`
-                      // For `Backspace` button in the soft keyboard:
-                      // en/fr input method:
-                      //      1. The button will not trigger `onKeyEvent` if the text field is not empty.
-                      //      2. The button will trigger `onKeyEvent` if the text field is empty.
-                      // ko/zh/ja input method: the button will trigger `onKeyEvent`
-                      //                     and the event will not popup if `KeyEventResult.handled` is returned.
-                      onChanged: handleSoftKeyboardInput,
+                      // Soft keyboard updates (including composing-range clears
+                      // where text length stays unchanged) arrive via
+                      // `_textController` listener `_handleSoftKeyboardControllerChanged`.
                     ).workaroundFreezeLinuxMint(),
             ),
           ];

@@ -1,3 +1,15 @@
+> [!NOTE]
+> **Fork & License Notice (AGPL-3.0):**
+> This repository is a modified fork of [rustdesk/rustdesk](https://github.com/rustdesk/rustdesk), licensed under the [GNU Affero General Public License v3.0](LICENCE) (modified December 2026). Submodule [`libs/hbb_common`](https://github.com/th997/hbb_common) is also modified accordingly.
+>
+> **主要优化条目（基于 RustDesk 1.5.5）：**
+> - **隐私与内网直连默认化**：清空默认官方中继服务器与 API 回落地址（不自动连接 `rustdesk.com`）；无中继服务器时跳过 IPv6 公网 STUN 探测；默认关闭自动版本更新检查。
+> - **展示名称与包名区分**：应用显示名称调整为 `RDesk`（Android 包名 `com.th.rdesk`），避免与官方发行版混淆。
+> - **移动端应用级窗口与虚拟屏适配**：支持从 iOS / Android 连接 Linux（X11）与 macOS 时按目标应用窗口自动创建/调整虚拟显示并自适应手机屏幕与输入法高度，减少切窗与缩放闪烁。
+> - **移动端触控与手势体验优化**：优化双指垂直滑动与缩放分离判定（避免双指上下滚动误触发缩放）；优化触摸模式单指拖拽与滚动体验，贴近手机操作习惯；首次打开软键盘默认收起顶部扩展工具栏。
+> - **移动端中文输入与 Linux X11 防丢字**：重构移动端软键盘组合输入（IME composing）增量追踪并串行化 FFI 按键发送；Linux X11 服务端对非 ASCII 文本改走带 host owner 标记的剪贴板 + `Shift+Insert` 粘贴，解决 `fcitx5` / Electron 等场景下中文丢字问题。
+> - **移动端后台切回画面恢复**：修复 iOS / Android 切后台再返回后长时间停留在「已连接，等待画面传输…」的问题。
+
 <p align="center">
   <img src="res/logo-header.svg" alt="RustDesk - Your remote desktop"><br>
   <a href="#raw-steps-to-build">Build</a> •
