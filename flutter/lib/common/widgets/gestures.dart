@@ -114,6 +114,10 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
         default:
           break;
       }
+      if (d.pointerCount == 0) {
+        _currentState = GestureState.none;
+        return;
+      }
       _debounceTimer = Timer(Duration(milliseconds: 200), () {
         _currentState = GestureState.none;
       });
@@ -207,6 +211,7 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
   GestureDragDownCallback? onHoldDragDown;
   GestureDragCancelCallback? onHoldDragCancel;
   GestureDragEndCallback? onHoldDragEnd;
+  bool Function()? allowDragOnImmediateMove;
 
   bool _isStart = false;
 
@@ -240,6 +245,10 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
 
   @override
   void addAllowedPointer(PointerDownEvent event) {
+    if (_trackers.isNotEmpty || _secondTap != null) {
+      _reset();
+      return;
+    }
     if (_firstTap != null) {
       if (!_firstTap!.isWithinGlobalTolerance(event, kDoubleTapSlop)) {
         // Ignore out-of-bounds second taps.
@@ -276,17 +285,30 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
   }
 
   void _handleEvent(PointerEvent event) {
-    final _TapTracker tracker = _trackers[event.pointer]!;
+    final _TapTracker? tracker = _trackers[event.pointer];
+    if (tracker == null) {
+      return;
+    }
     if (event is PointerUpEvent) {
       if (_firstTap == null && _secondTap == null) {
         _registerFirstTap(tracker);
-      } else if (_secondTap != null) {
-        if (event.pointer == _secondTap!.pointer) {
+      } else if (_secondTap != null && event.pointer == _secondTap!.pointer) {
+        final wasStarted = _isStart;
+        _isStart = false;
+        _stopSecondTapDownTimer();
+        final _TapTracker secondTap = _secondTap!;
+        _secondTap = null;
+        _trackers.remove(secondTap.pointer);
+        _freezeTracker(secondTap);
+        if (wasStarted) {
+          GestureBinding.instance.gestureArena.release(secondTap.pointer);
           if (onHoldDragEnd != null) {
             onHoldDragEnd!(DragEndDetails());
-            _secondTap = null;
-            _isStart = false;
           }
+        } else {
+          secondTap.entry.resolve(GestureDisposition.rejected);
+          GestureBinding.instance.gestureArena.release(secondTap.pointer);
+          _reset();
         }
       } else {
         _reject(tracker);
@@ -296,23 +318,24 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
         _registerSecondTap(tracker);
       }
     } else if (event is PointerMoveEvent) {
-      if (!tracker.isWithinGlobalTolerance(event, kDoubleTapTouchSlop)) {
-        if (_firstTap != null && _firstTap!.pointer == event.pointer) {
-          // first tap move
-          _reject(tracker);
-        } else if (_secondTap != null && _secondTap!.pointer == event.pointer) {
-          // debugPrint("_secondTap move");
-          // second tap move
-          if (!_isStart) {
+      if (_secondTap != null && _secondTap!.pointer == event.pointer) {
+        if (!_isStart &&
+            !tracker.isWithinGlobalTolerance(event, kDoubleTapTouchSlop)) {
+          if (allowDragOnImmediateMove?.call() ?? true) {
             _resolve();
-          }
-          if (onHoldDragUpdate != null) {
-            onHoldDragUpdate!(DragUpdateDetails(
-                globalPosition: event.position,
-                localPosition: event.localPosition,
-                delta: event.delta));
+          } else {
+            _reject(tracker);
+            return;
           }
         }
+        if (_isStart && onHoldDragUpdate != null) {
+          onHoldDragUpdate!(DragUpdateDetails(
+              globalPosition: event.position,
+              localPosition: event.localPosition,
+              delta: event.delta));
+        }
+      } else if (!tracker.isWithinGlobalTolerance(event, kDoubleTapTouchSlop)) {
+        _reject(tracker);
       }
     } else if (event is PointerCancelEvent) {
       _reject(tracker);
@@ -324,21 +347,53 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
 
   @override
   void rejectGesture(int pointer) {
-    _TapTracker? tracker = _trackers[pointer];
-    // If tracker isn't in the list, check if this is the first tap tracker
-    if (tracker == null && _firstTap != null && _firstTap!.pointer == pointer) {
-      tracker = _firstTap;
+    if (_firstTap != null && _firstTap!.pointer == pointer) {
+      final _TapTracker firstTap = _firstTap!;
+      _firstTap = null;
+      _stopFirstTapUpTimer();
+      _trackers.remove(firstTap.pointer);
+      _freezeTracker(firstTap);
+      if (_secondTap == null) {
+        _reset();
+      }
+      return;
     }
-    // If tracker is still null, we rejected ourselves already
+    if (_secondTap != null && _secondTap!.pointer == pointer) {
+      final wasStarted = _isStart;
+      _isStart = false;
+      final _TapTracker secondTap = _secondTap!;
+      _secondTap = null;
+      _stopSecondTapDownTimer();
+      _trackers.remove(secondTap.pointer);
+      _freezeTracker(secondTap);
+      _reset();
+      if (wasStarted) {
+        _checkCancel();
+      }
+      return;
+    }
+    final _TapTracker? tracker = _trackers.remove(pointer);
     if (tracker != null) {
-      _reject(tracker);
+      _freezeTracker(tracker);
+      if (_firstTap != null || _secondTap != null) {
+        _reset();
+      }
     }
   }
 
   void _resolve() {
+    if (_secondTap == null || _isStart) {
+      return;
+    }
+    _stopFirstTapUpTimer();
     _stopSecondTapDownTimer();
-    _firstTap?.entry.resolve(GestureDisposition.accepted);
-    _secondTap?.entry.resolve(GestureDisposition.accepted);
+    if (_firstTap != null) {
+      final _TapTracker firstTap = _firstTap!;
+      _firstTap = null;
+      firstTap.entry.resolve(GestureDisposition.accepted);
+      GestureBinding.instance.gestureArena.release(firstTap.pointer);
+    }
+    _secondTap!.entry.resolve(GestureDisposition.accepted);
     _isStart = true;
     // TODO start details
     if (onHoldDragStart != null) {
@@ -352,12 +407,30 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
 
   void _reject(_TapTracker tracker) {
     try {
-      _checkCancel();
+      final wasStarted = _isStart;
       _isStart = false;
       _trackers.remove(tracker.pointer);
-      tracker.entry.resolve(GestureDisposition.rejected);
       _freezeTracker(tracker);
-      _reset();
+      final bool wasFirstTap = tracker == _firstTap;
+      final bool wasSecondTap = tracker == _secondTap;
+      if (wasFirstTap) {
+        _firstTap = null;
+        _stopFirstTapUpTimer();
+      }
+      if (wasSecondTap) {
+        _secondTap = null;
+        _stopSecondTapDownTimer();
+      }
+      tracker.entry.resolve(GestureDisposition.rejected);
+      if (wasFirstTap || wasSecondTap) {
+        GestureBinding.instance.gestureArena.release(tracker.pointer);
+      }
+      if (_firstTap != null || _secondTap != null) {
+        _reset();
+      }
+      if (wasStarted) {
+        _checkCancel();
+      }
     } catch (e) {
       debugPrint("Failed to _reject:$e");
     }
@@ -370,31 +443,31 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
   }
 
   void _reset() {
+    final wasStarted = _isStart;
     _isStart = false;
     // debugPrint("reset");
     _stopFirstTapUpTimer();
     _stopSecondTapDownTimer();
     if (_firstTap != null) {
-      if (_trackers.isNotEmpty) {
-        _checkCancel();
-      }
-      // Note, order is important below in order for the resolve -> reject logic
-      // to work properly.
       final _TapTracker tracker = _firstTap!;
       _firstTap = null;
-      _reject(tracker);
+      _trackers.remove(tracker.pointer);
+      _freezeTracker(tracker);
+      tracker.entry.resolve(GestureDisposition.rejected);
       GestureBinding.instance.gestureArena.release(tracker.pointer);
-
-      if (_secondTap != null) {
-        final _TapTracker tracker = _secondTap!;
-        _secondTap = null;
-        _reject(tracker);
-        GestureBinding.instance.gestureArena.release(tracker.pointer);
-      }
     }
-    _firstTap = null;
-    _secondTap = null;
+    if (_secondTap != null) {
+      final _TapTracker tracker = _secondTap!;
+      _secondTap = null;
+      _trackers.remove(tracker.pointer);
+      _freezeTracker(tracker);
+      tracker.entry.resolve(GestureDisposition.rejected);
+      GestureBinding.instance.gestureArena.release(tracker.pointer);
+    }
     _clearTrackers();
+    if (wasStarted) {
+      _checkCancel();
+    }
   }
 
   void _registerFirstTap(_TapTracker tracker) {
@@ -404,6 +477,7 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
     // work properly.
     _freezeTracker(tracker);
     _trackers.remove(tracker.pointer);
+    _clearTrackers();
     _firstTap = tracker;
   }
 
@@ -411,7 +485,6 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
     if (_firstTap != null) {
       _stopFirstTapUpTimer();
       _freezeTracker(_firstTap!);
-      _firstTap = null;
     }
 
     _startSecondTapDownTimer();
@@ -423,8 +496,12 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
   }
 
   void _clearTrackers() {
-    _trackers.values.toList().forEach(_reject);
-    assert(_trackers.isEmpty);
+    final remaining = _trackers.values.toList();
+    _trackers.clear();
+    for (final tracker in remaining) {
+      _freezeTracker(tracker);
+      tracker.entry.resolve(GestureDisposition.rejected);
+    }
   }
 
   void _freezeTracker(_TapTracker tracker) {

@@ -920,7 +920,15 @@ impl InvokeUiSession for FlutterHandler {
             .values_mut()
             .for_each(|h| {
                 h.renderer.is_support_multi_ui_session = is_support_multi_ui_session;
+                sync_session_displays_on_peer_info(
+                    &mut h.displays,
+                    pi.displays.len(),
+                    cfg!(any(target_os = "android", target_os = "ios")),
+                );
             });
+        for rgba_data in self.display_rgbas.write().unwrap().values_mut() {
+            rgba_data.valid = false;
+        }
         self.push_event(
             "peer_info",
             &[
@@ -1757,6 +1765,33 @@ pub fn session_next_rgba(session_id: SessionID, display: usize) {
 }
 
 #[inline]
+fn sync_session_displays_on_peer_info(
+    displays: &mut Vec<usize>,
+    peer_display_count: usize,
+    single_display_only: bool,
+) {
+    if single_display_only {
+        displays.clear();
+    } else {
+        displays.retain(|&d| d < peer_display_count);
+    }
+}
+
+#[inline]
+fn update_session_displays_on_set_size(
+    displays: &mut Vec<usize>,
+    display: usize,
+    single_display_only: bool,
+) {
+    if single_display_only {
+        displays.clear();
+        displays.push(display);
+    } else if !displays.contains(&display) {
+        displays.push(display);
+    }
+}
+
+#[inline]
 pub fn session_set_size(session_id: SessionID, display: usize, width: usize, height: usize) {
     for s in sessions::get_sessions() {
         if let Some(h) = s
@@ -1768,9 +1803,11 @@ pub fn session_set_size(session_id: SessionID, display: usize, width: usize, hei
         {
             // If the session is the first connection, displays is not set yet.
             // `displays`` is set while switching displays or adding a new session.
-            if !h.displays.contains(&display) {
-                h.displays.push(display);
-            }
+            update_session_displays_on_set_size(
+                &mut h.displays,
+                display,
+                cfg!(any(target_os = "android", target_os = "ios")),
+            );
             h.renderer.set_size(display, width, height);
             break;
         }
@@ -2525,5 +2562,39 @@ pub(super) mod async_tasks {
             super::APP_TYPE_MAIN,
             serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
         );
+    }
+}
+
+#[cfg(test)]
+mod session_display_tests {
+    use super::*;
+
+    #[test]
+    fn mobile_reconnect_from_secondary_display_keeps_single_display() {
+        let mut displays = vec![1usize];
+        sync_session_displays_on_peer_info(&mut displays, 1, true);
+        assert!(displays.is_empty());
+
+        update_session_displays_on_set_size(&mut displays, 0, true);
+        assert_eq!(displays, vec![0]);
+
+        // Even if set_size runs twice with changing active display indices on mobile,
+        // soft rendering requires `h.displays.len() <= 1`.
+        update_session_displays_on_set_size(&mut displays, 1, true);
+        assert_eq!(displays, vec![1]);
+    }
+
+    #[test]
+    fn desktop_preserves_multi_display_and_prunes_removed_displays() {
+        let mut displays = Vec::new();
+        update_session_displays_on_set_size(&mut displays, 0, false);
+        update_session_displays_on_set_size(&mut displays, 1, false);
+        assert_eq!(displays, vec![0, 1]);
+
+        sync_session_displays_on_peer_info(&mut displays, 2, false);
+        assert_eq!(displays, vec![0, 1]);
+
+        sync_session_displays_on_peer_info(&mut displays, 1, false);
+        assert_eq!(displays, vec![0]);
     }
 }

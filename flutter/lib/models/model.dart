@@ -1515,6 +1515,16 @@ class FfiModel with ChangeNotifier {
       }
       _pi.displays.value = newDisplays;
       _pi.displaysCount.value = _pi.displays.length;
+      if (isMobile &&
+          !isCache &&
+          mobileVDisplayActive.value &&
+          (mobileVDisplayIndex.value < 0 ||
+              mobileVDisplayIndex.value >= _pi.displays.length)) {
+        mobileVDisplayActive.value = false;
+        mobileVDisplayBusy.value = false;
+        mobileVDisplayIndex.value = -1;
+        _pendingMobileVDisplaySwitchIndex = null;
+      }
       if (_pi.currentDisplay < _pi.displays.length) {
         // now replaced to _updateCurDisplay
         updateCurDisplay(sessionId);

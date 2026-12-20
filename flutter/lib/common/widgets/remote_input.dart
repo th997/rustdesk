@@ -105,6 +105,7 @@ class _RawTouchGestureDetectorRegionState
   bool _touchModePanStarted = false;
   bool _touchModeScrollActive = false;
   bool _touchModeHoldDragActive = false;
+  bool _mouseModeHoldDragActive = false;
   bool _twoFingerScrollCursorMoved = false;
   Offset _doubleFinerTapPosition = Offset.zero;
 
@@ -332,6 +333,17 @@ class _RawTouchGestureDetectorRegionState
     }
   }
 
+  Future<void> _releaseHoldDragIfActive() {
+    if (_mouseModeHoldDragActive || _touchModeHoldDragActive) {
+      _mouseModeHoldDragActive = false;
+      _touchModeHoldDragActive = false;
+      if (!isSpecialHoldDragActive) {
+        return inputModel.sendMouse('up', MouseButtons.left);
+      }
+    }
+    return Future.value();
+  }
+
   onHoldDragStart(DragStartDetails d) async {
     lastDeviceKind = d.kind;
     if (isNotTouchBasedDevice()) {
@@ -339,6 +351,7 @@ class _RawTouchGestureDetectorRegionState
     }
     if (!handleTouch) {
       if (isSpecialHoldDragActive) return;
+      _mouseModeHoldDragActive = true;
       await inputModel.sendMouse('down', MouseButtons.left);
     } else if (_isMobilePhoneTouchMode && !inputModel.relativeMouseMode.value) {
       final startPos = d.localPosition != Offset.zero
@@ -359,7 +372,7 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     if (!handleTouch) {
-      if (isSpecialHoldDragActive) return;
+      if (isSpecialHoldDragActive || !_mouseModeHoldDragActive) return;
       await ffi.cursorModel.updatePan(d.delta, d.localPosition, handleTouch);
     } else if (_isMobilePhoneTouchMode &&
         _touchModeHoldDragActive &&
@@ -370,14 +383,11 @@ class _RawTouchGestureDetectorRegionState
 
   onHoldDragEnd(DragEndDetails d) async {
     if (isNotTouchBasedDevice()) {
+      _mouseModeHoldDragActive = false;
+      _touchModeHoldDragActive = false;
       return;
     }
-    if (!handleTouch) {
-      await inputModel.sendMouse('up', MouseButtons.left);
-    } else if (_touchModeHoldDragActive) {
-      _touchModeHoldDragActive = false;
-      await inputModel.sendMouse('up', MouseButtons.left);
-    }
+    await _releaseHoldDragIfActive();
   }
 
   onOneFingerPanStart(BuildContext context, DragStartDetails d) async {
@@ -387,6 +397,7 @@ class _RawTouchGestureDetectorRegionState
     if (isNotTouchBasedDevice()) {
       return;
     }
+    await _releaseHoldDragIfActive();
     if (handleTouch) {
       if (_isMobilePhoneTouchMode && !inputModel.relativeMouseMode.value) {
         if (ffi.cursorModel
@@ -510,6 +521,7 @@ class _RawTouchGestureDetectorRegionState
     _touchModeScrollActive = false;
     _oneFingerScrollController.reset();
     _twoFingerScrollCursorMoved = false;
+    _releaseHoldDragIfActive();
     if (_touchModePanStarted) {
       _touchModePanStarted = false;
       if (!inputModel.relativeMouseMode.value && !isSpecialHoldDragActive) {
@@ -611,10 +623,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onHoldDragCancel() async {
-    if (_touchModeHoldDragActive) {
-      _touchModeHoldDragActive = false;
-      await inputModel.sendMouse('up', MouseButtons.left);
-    }
+    await _releaseHoldDragIfActive();
   }
   get onThreeFingerVerticalDragUpdate => ffi.ffiModel.isPeerAndroid
       ? null
@@ -664,7 +673,8 @@ class _RawTouchGestureDetectorRegionState
                 ..onHoldDragStart = onHoldDragStart
                 ..onHoldDragUpdate = onHoldDragUpdate
                 ..onHoldDragCancel = onHoldDragCancel
-                ..onHoldDragEnd = onHoldDragEnd),
+                ..onHoldDragEnd = onHoldDragEnd
+                ..allowDragOnImmediateMove = () => !_isMobilePhoneTouchMode),
       DoubleFinerTapGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<DoubleFinerTapGestureRecognizer>(
               () => DoubleFinerTapGestureRecognizer(), (instance) {
