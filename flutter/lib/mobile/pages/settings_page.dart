@@ -38,7 +38,12 @@ class SettingsPage extends StatefulWidget implements PageShape {
   State<SettingsPage> createState() => _SettingsState();
 }
 
-const url = 'https://rustdesk.com/';
+const url = 'https://github.com/th997/rustdesk';
+const _aboutUrlLabel = 'github.com/th997/rustdesk';
+const _privacyPolicyUrl =
+    'https://github.com/th997/rustdesk/blob/master/PRIVACY.md';
+const _licenseUrl =
+    'https://github.com/th997/rustdesk/blob/master/LICENCE';
 
 enum KeepScreenOn {
   never,
@@ -1066,7 +1071,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                 title: Text('${translate('Version')}: $version'),
                 value: Padding(
                   padding: EdgeInsets.symmetric(vertical: 8),
-                  child: Text('rustdesk.com',
+                  child: Text(_aboutUrlLabel,
                       style: TextStyle(
                         decoration: TextDecoration.underline,
                       )),
@@ -1099,9 +1104,23 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             SettingsTile(
               title: Text(translate("Privacy Statement")),
               onPressed: (context) =>
-                  launchUrlString('https://rustdesk.com/privacy.html'),
+                  launchUrlString(_privacyPolicyUrl),
               leading: Icon(Icons.privacy_tip),
-            )
+            ),
+            SettingsTile(
+              title: Text(translate("License")),
+              value: Padding(
+                padding: EdgeInsets.symmetric(vertical: 8),
+                child: Text(
+                  'AGPL-3.0 (Based on RustDesk)',
+                  style: TextStyle(
+                    decoration: TextDecoration.underline,
+                  ),
+                ),
+              ),
+              onPressed: (context) => launchUrlString(_licenseUrl),
+              leading: Icon(Icons.description),
+            ),
           ],
         ),
       ],
@@ -1212,12 +1231,11 @@ void showAbout(OverlayDialogManager dialogManager) {
         Text('Version: $version'),
         InkWell(
             onTap: () async {
-              const url = 'https://rustdesk.com/';
               await launchUrl(Uri.parse(url));
             },
             child: Padding(
               padding: EdgeInsets.symmetric(vertical: 8),
-              child: Text('rustdesk.com',
+              child: Text(_aboutUrlLabel,
                   style: TextStyle(
                     decoration: TextDecoration.underline,
                   )),

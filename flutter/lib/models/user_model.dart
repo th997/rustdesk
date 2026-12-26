@@ -60,7 +60,8 @@ class UserModel {
       return;
     }
     _updateLocalUserInfo();
-    final url = await bind.mainGetApiServer();
+    final url = (await bind.mainGetApiServer()).trim();
+    if (url.isEmpty) return;
     final body = {
       'id': await bind.mainGetMyId(),
       'uuid': await bind.mainGetUuid()
@@ -170,17 +171,19 @@ class UserModel {
   Future<void> logOut({String? apiServer}) async {
     final tag = gFFI.dialogManager.showLoading(translate('Waiting'));
     try {
-      final url = apiServer ?? await bind.mainGetApiServer();
-      final authHeaders = getHttpHeaders();
-      authHeaders['Content-Type'] = "application/json";
-      await http
-          .post(Uri.parse('$url/api/logout'),
-              body: jsonEncode({
-                'id': await bind.mainGetMyId(),
-                'uuid': await bind.mainGetUuid(),
-              }),
-              headers: authHeaders)
-          .timeout(Duration(seconds: 2));
+      final url = (apiServer ?? await bind.mainGetApiServer()).trim();
+      if (url.isNotEmpty) {
+        final authHeaders = getHttpHeaders();
+        authHeaders['Content-Type'] = "application/json";
+        await http
+            .post(Uri.parse('$url/api/logout'),
+                body: jsonEncode({
+                  'id': await bind.mainGetMyId(),
+                  'uuid': await bind.mainGetUuid(),
+                }),
+                headers: authHeaders)
+            .timeout(Duration(seconds: 2));
+      }
     } catch (e) {
       debugPrint("request /api/logout failed: err=$e");
     } finally {
@@ -191,7 +194,11 @@ class UserModel {
 
   /// throw [RequestException]
   Future<LoginResponse> login(LoginRequest loginRequest) async {
-    final url = await bind.mainGetApiServer();
+    final url = (await bind.mainGetApiServer()).trim();
+    if (url.isEmpty) {
+      throw RequestException(0,
+          'Please configure your self-hosted API server in Settings -> ID/Relay Server.');
+    }
     final resp = await http.post(Uri.parse('$url/api/login'),
         body: jsonEncode(loginRequest.toJson()));
 

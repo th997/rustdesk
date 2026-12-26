@@ -271,12 +271,12 @@ pub fn translate_locale(name: String, locale: &str) -> String {
         if let Some(value) = placeholder_value.as_ref() {
             s = s.replace("{}", &value);
         }
-        if !crate::is_rustdesk() {
+        let app_name = crate::common::ui_display_app_name();
+        if app_name != "RustDesk" {
             if s.contains("RustDesk")
                 && !name.starts_with("upgrade_rustdesk_server_pro")
                 && name != "powered_by_me"
             {
-                let app_name = crate::get_app_name();
                 if !app_name.contains("RustDesk") {
                     s = s.replace("RustDesk", &app_name);
                 } else {
@@ -497,5 +497,24 @@ mod test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_ui_display_app_name_replaces_rustdesk_in_translations() {
+        use super::*;
+
+        assert_eq!(crate::get_app_name(), "RustDesk");
+        assert_eq!(crate::common::ui_display_app_name(), "RDesk");
+
+        let en_status = translate_locale("connecting_status".to_owned(), "en");
+        assert!(en_status.contains("RDesk"), "{en_status:?}");
+        assert!(!en_status.contains("RustDesk"), "{en_status:?}");
+
+        let zh_about = translate_locale("About RustDesk".to_owned(), "zh-CN");
+        assert!(zh_about.contains("RDesk"), "{zh_about:?}");
+        assert!(!zh_about.contains("RustDesk"), "{zh_about:?}");
+
+        let powered = translate_locale("powered_by_me".to_owned(), "en");
+        assert!(powered.contains("RustDesk"), "{powered:?}");
     }
 }
