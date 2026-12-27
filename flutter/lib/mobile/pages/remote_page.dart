@@ -29,7 +29,7 @@ import '../widgets/mobile_resume_recovery_utils.dart';
 import '../widgets/mobile_vdisplay_utils.dart';
 import '../widgets/soft_keyboard_input_utils.dart';
 
-final initText = '1' * 1024;
+final initText = kSoftKeyboardInitText;
 
 // Workaround for Android (default input method, Microsoft SwiftKey keyboard) when using physical keyboard.
 // When connecting a physical keyboard, `KeyEvent.physicalKey.usbHidUsage` are wrong is using Microsoft SwiftKey keyboard.

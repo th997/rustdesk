@@ -1238,16 +1238,18 @@ fn stop_rustdesk_servers() {
     ));
 }
 
+const CM_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
 fn should_start_server(
     try_x11: bool,
     is_display_changed: bool,
     uid: &mut String,
     desktop: &Desktop,
     cm0: &mut bool,
+    last_cm_check: &mut Option<Instant>,
     last_restart: &mut Instant,
     server: &mut Option<Child>,
 ) -> bool {
-    let cm = get_cm();
     let mut start_new = false;
     let mut should_kill = false;
 
@@ -1259,8 +1261,17 @@ fn should_start_server(
         should_kill = true;
     }
 
+    let cm = if !should_kill
+        && last_cm_check.map_or(true, |t| t.elapsed() >= CM_CHECK_INTERVAL)
+    {
+        *last_cm_check = Some(Instant::now());
+        Some(get_cm())
+    } else {
+        None
+    };
+
     if !should_kill
-        && !cm
+        && cm == Some(false)
         && ((*cm0 && last_restart.elapsed().as_secs() > 60)
             || last_restart.elapsed().as_secs() > 3600)
     {
@@ -1299,7 +1310,9 @@ fn should_start_server(
     if start_new && is_system_preparing_for_sleep() {
         start_new = false;
     }
-    *cm0 = cm;
+    if let Some(cm) = cm {
+        *cm0 = cm;
+    }
     start_new
 }
 
@@ -1372,6 +1385,7 @@ pub fn start_os_service() {
     }
 
     let mut cm0 = false;
+    let mut last_cm_check: Option<Instant> = None;
     let mut last_restart = Instant::now();
     #[cfg(feature = "drm")]
     let mut drm_capture = DrmCaptureSwitch::new();
@@ -1387,7 +1401,7 @@ pub fn start_os_service() {
             stop_server(&mut user_server);
             force_stop_server();
         }
-        desktop.refresh(&uinput_fallback);
+        desktop.refresh(&uinput_fallback, &uinput_changes);
         update_active_user_lookup_cache(&desktop);
 
         // Duplicate logic here with should_start_server.
@@ -1409,6 +1423,7 @@ pub fn start_os_service() {
                 &mut uid,
                 &desktop,
                 &mut cm0,
+                &mut last_cm_check,
                 &mut last_restart,
                 &mut server,
             ) {
@@ -1472,6 +1487,7 @@ pub fn start_os_service() {
                 &mut uid,
                 &desktop,
                 &mut cm0,
+                &mut last_cm_check,
                 &mut last_restart,
                 &mut user_server,
             ) {
@@ -1631,16 +1647,47 @@ pub fn get_active_userid_cached() -> Option<u32> {
     get_active_user_id_name_from_cache().and_then(|(uid, _)| uid.parse::<u32>().ok())
 }
 
+fn exe_bytes_without_deleted(path: &Path) -> &[u8] {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    bytes.strip_suffix(b" (deleted)").unwrap_or(bytes)
+}
+
+fn cmdline_has_arg(cmdline: &[u8], arg: &[u8]) -> bool {
+    cmdline.split(|&b| b == 0).skip(1).any(|a| a == arg)
+}
+
 fn get_cm() -> bool {
-    // Runs twice a second in the service loop, so walk /proc rather than forking `ps aux`; that
-    // fork is also what the `CMD_PS` audit-message workaround this replaces was for.
-    let cm = format!(
-        "{} --cm",
-        std::env::current_exe()
-            .unwrap_or_default()
-            .to_string_lossy()
-    );
-    any_process(None, "cmdline", |cmdline| cmdline.contains(&cm))
+    let Ok(self_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let expected_exe = exe_bytes_without_deleted(&self_exe);
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        if !file_name
+            .to_str()
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let proc_path = entry.path();
+        let Ok(exe) = std::fs::read_link(proc_path.join("exe")) else {
+            continue;
+        };
+        if exe_bytes_without_deleted(&exe) != expected_exe {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(proc_path.join("cmdline")) else {
+            continue;
+        };
+        if cmdline_has_arg(&cmdline, b"--cm") {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn is_login_wayland() -> bool {
@@ -2932,10 +2979,29 @@ mod desktop {
             last
         }
 
+        fn seat0_watcher_matches(
+            sid: &str,
+            uinput_changes: &uinput_session::SessionChanges,
+        ) -> Option<bool> {
+            if sid.is_empty() {
+                return Some(false);
+            }
+            match &*uinput_changes.borrow() {
+                uinput_session::Seat::Seat0(active_sid) => Some(active_sid == sid),
+                _ => None,
+            }
+        }
+
         /// Preserves an active seat0 session's cached identity so the service loop only retries
         /// late Wayland display discovery instead of repeating the full seat lookup.
-        pub fn refresh(&mut self, uinput_fallback: &uinput_session::FallbackSeat) {
-            if !self.sid.is_empty() && is_active_and_seat0(&self.sid) {
+        pub fn refresh(
+            &mut self,
+            uinput_fallback: &uinput_session::FallbackSeat,
+            uinput_changes: &uinput_session::SessionChanges,
+        ) {
+            let is_active = Self::seat0_watcher_matches(&self.sid, uinput_changes)
+                .unwrap_or_else(|| is_active_and_seat0(&self.sid));
+            if is_active {
                 #[cfg(feature = "drm")]
                 if self.tty_greeter {
                     self.adopt_wayland_tty_greeter();
@@ -3090,6 +3156,47 @@ mod desktop {
             let greeter = session("0", "gdm", DISPLAY_SERVER_WAYLAND);
             assert_eq!(greeter.root_server_session(), Some(""));
             assert!(greeter.uses_service_environment());
+        }
+
+        #[test]
+        fn seat0_watcher_replaces_loginctl_when_seat0_known() {
+            let (seat, changes) = watch::channel(Seat::Unavailable);
+            assert_eq!(Desktop::seat0_watcher_matches("", &changes), Some(false));
+            assert_eq!(Desktop::seat0_watcher_matches("c1", &changes), None);
+
+            seat.send_replace(Seat::Seat0("c1".into()));
+            assert_eq!(Desktop::seat0_watcher_matches("c1", &changes), Some(true));
+            assert_eq!(Desktop::seat0_watcher_matches("c2", &changes), Some(false));
+
+            seat.send_replace(Seat::Changing);
+            assert_eq!(Desktop::seat0_watcher_matches("c1", &changes), None);
+
+            seat.send_replace(Seat::Fallback("c1".into()));
+            assert_eq!(Desktop::seat0_watcher_matches("c1", &changes), None);
+        }
+
+        #[test]
+        fn cm_matching_handles_deleted_exe_and_exact_arg() {
+            assert_eq!(
+                super::exe_bytes_without_deleted(Path::new("/usr/share/rustdesk/rustdesk (deleted)")),
+                b"/usr/share/rustdesk/rustdesk"
+            );
+            assert_eq!(
+                super::exe_bytes_without_deleted(Path::new("/usr/share/rustdesk/rustdesk")),
+                b"/usr/share/rustdesk/rustdesk"
+            );
+            assert!(super::cmdline_has_arg(
+                b"/usr/share/rustdesk/rustdesk\0--cm\0",
+                b"--cm"
+            ));
+            assert!(!super::cmdline_has_arg(
+                b"/usr/share/rustdesk/rustdesk\0--server\0",
+                b"--cm"
+            ));
+            assert!(!super::cmdline_has_arg(
+                b"/usr/share/rustdesk/rustdesk\0--cm-extra\0",
+                b"--cm"
+            ));
         }
     }
 }

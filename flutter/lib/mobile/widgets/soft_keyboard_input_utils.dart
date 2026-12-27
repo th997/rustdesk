@@ -1,5 +1,12 @@
 import 'package:flutter/services.dart';
 
+/// Non-printable sentinel character used to pre-fill the hidden mobile soft
+/// keyboard TextFormField so Backspace remains detectable on an empty remote
+/// input without exposing an alphanumeric character like `'1'` to iOS/Android
+/// IMEs (e.g. WeChat voice input or Hangul/dead-key rewrites).
+const String kSoftKeyboardSeedChar = '\u200B';
+final String kSoftKeyboardInitText = kSoftKeyboardSeedChar * 1024;
+
 /// Net edit emitted by [SoftKeyboardInputTracker.update] for committed text.
 class SoftKeyboardInputDelta {
   final int backspaces;
@@ -79,13 +86,31 @@ List<SoftKeyboardAction> buildSoftKeyboardActions(SoftKeyboardInputDelta delta) 
 /// disappears on length-shrinking or equal-length commits.
 class SoftKeyboardInputTracker {
   String _committedText;
+  String _seedChar;
 
-  SoftKeyboardInputTracker(this._committedText);
+  SoftKeyboardInputTracker(String initialText)
+      : _committedText = initialText,
+        _seedChar = _inferSeedChar(initialText);
+
+  static String _inferSeedChar(String text) {
+    if (text.length >= 8) {
+      final first = text[0];
+      if (text.startsWith(first * 8)) {
+        return first;
+      }
+    }
+    return '';
+  }
+
+  static String _stripSentinel(String text) => text.isEmpty
+      ? text
+      : text.replaceAll(kSoftKeyboardSeedChar, '');
 
   String get committedText => _committedText;
 
   void reset(String initialText) {
     _committedText = initialText;
+    _seedChar = _inferSeedChar(initialText);
   }
 
   SoftKeyboardInputDelta update(
@@ -101,11 +126,15 @@ class SoftKeyboardInputTracker {
 
     // Preserve clipboard full-replace behavior when paste overwrites initText.
     if (!hasComposing &&
-        _committedText.startsWith('11111111') &&
+        _seedChar.isNotEmpty &&
+        _committedText.startsWith(_seedChar * 8) &&
         value.text.isNotEmpty &&
-        !value.text.startsWith('1')) {
+        !value.text.startsWith(_seedChar)) {
       _committedText = value.text;
-      return SoftKeyboardInputDelta(inserted: value.text);
+      final inserted = _stripSentinel(value.text);
+      return inserted.isEmpty
+          ? SoftKeyboardInputDelta.empty
+          : SoftKeyboardInputDelta(inserted: inserted);
     }
 
     final String effectiveCommitted;
@@ -152,7 +181,7 @@ class SoftKeyboardInputTracker {
     }
 
     final backspaces = _committedText.substring(common).runes.length;
-    final inserted = effectiveCommitted.substring(common);
+    final inserted = _stripSentinel(effectiveCommitted.substring(common));
     _committedText = effectiveCommitted;
 
     return SoftKeyboardInputDelta(

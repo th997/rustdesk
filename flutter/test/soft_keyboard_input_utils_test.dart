@@ -3,7 +3,7 @@ import 'package:flutter_hbb/mobile/widgets/soft_keyboard_input_utils.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  final seed = '1' * 1024;
+  final seed = kSoftKeyboardInitText;
 
   TextEditingValue makeValue(String suffix, {int composingStart = -1, int composingEnd = -1}) {
     final text = '$seed$suffix';
@@ -100,12 +100,12 @@ void main() {
       expect(d3.backspaces, 1);
       expect(d3.inserted, '');
 
-      final d4 = tracker.update(TextEditingValue(text: '1' * 1022));
+      final d4 = tracker.update(TextEditingValue(text: kSoftKeyboardSeedChar * 1022));
       expect(d4.backspaces, 2);
       expect(d4.inserted, '');
 
       // Surrogate pair replacement: "😀" -> "😁" must send 1 backspace and full "😁"
-      final emojiSeed = '1' * 1022;
+      final emojiSeed = kSoftKeyboardSeedChar * 1022;
       final d5 = tracker.update(TextEditingValue(text: '$emojiSeed😀'));
       expect(d5.inserted, '😀');
 
@@ -172,6 +172,27 @@ void main() {
           SoftKeyboardAction(SoftKeyboardActionType.keyChar, '\n'),
         ],
       );
+    });
+
+    test('never leaks sentinel when IME rewrites across seed boundary or pastes digits', () {
+      final tracker = SoftKeyboardInputTracker(seed);
+
+      // Simulate iOS voice/IME deleting 1 seed char then restoring it with text.
+      final shrunk = tracker.update(
+        TextEditingValue(text: kSoftKeyboardSeedChar * 1023),
+      );
+      expect(shrunk.backspaces, 1);
+      expect(shrunk.inserted, '');
+
+      final restored = tracker.update(makeValue('每次输入完'));
+      expect(restored.backspaces, 0);
+      expect(restored.inserted, '每次输入完');
+
+      // Full-replace paste starting with digit '1' does not trigger 1023 backspaces.
+      tracker.reset(seed);
+      final pastedDigits = tracker.update(const TextEditingValue(text: '12345'));
+      expect(pastedDigits.backspaces, 0);
+      expect(pastedDigits.inserted, '12345');
     });
   });
 }
